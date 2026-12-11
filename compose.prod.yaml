@@ -1,0 +1,118 @@
+# Production overlay: adds the app service on top of compose.yaml.
+#
+# Normal prod:  ./scripts/deploy.sh       (pulls voidkey/vectoria:latest from Docker Hub)
+# Build locally: ./scripts/build-push.sh  (builds via buildx and pushes to Docker Hub)
+#
+# No `build:` key here on purpose — prod should never build. If you really
+# need to build on the host (emergency), run `docker build -t voidkey/vectoria:latest .`
+# first, then re-run deploy.sh.
+
+services:
+  db:
+    # Guard against a runaway query or autovacuum spike eating enough
+    # host memory that the neighbouring app/worker containers also OOM.
+    # 2 GB fits comfortably for low-hundreds-of-thousands docs with
+    # pgvector indexes; bump when the dataset grows.
+    mem_limit: 2g
+    memswap_limit: 3g
+
+  redis:
+    # Rate-limit token buckets and shared state are O(keys × tokens),
+    # tiny compared with app/worker memory. 512 MB leaves comfortable
+    # headroom even if we start caching parse results here later.
+    mem_limit: 512m
+    memswap_limit: 1g
+
+  app:
+    image: ${VECTORIA_IMAGE:-voidkey/vectoria:latest}
+    env_file: ${ENV_FILE:-.env.prod}
+    # --limit-max-requests recycles the uvicorn process after N requests to
+    # bound pseudo-leak accumulation (glibc arena fragmentation, Python arena
+    # retention). This is a single-process server (no --workers supervisor), so
+    # the "supervisor" that brings it back is Docker's `restart: unless-stopped`
+    # below — which only fires when the process actually EXITS. Without a
+    # graceful-shutdown deadline, a lingering keepalive/long-poll connection
+    # pins the process in "Waiting for connections to close" forever: it stops
+    # serving but never exits, so Docker never restarts it and /metrics goes
+    # absent (VectoriaApiAbsent). --timeout-graceful-shutdown forces exit after
+    # the deadline so the recycle completes in seconds; restart cost is low
+    # because heavy imports are warmed in the image's model cache.
+    #
+    # Size the limit against request RATE, not gut feel: each recycle costs a
+    # few seconds of refused connections, and up to the full graceful-shutdown
+    # deadline (plus a 5xx for the in-flight request) if an upload is midway.
+    # A busy environment polling document status runs ~1k req/min, so the old
+    # 1000 recycled the process every ~60s — a self-inflicted restart loop that
+    # read to users as the API hanging. 100k keeps the leak ceiling while
+    # putting the recycle interval in the hours.
+    command:
+      ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000",
+       "--limit-max-requests", "100000", "--timeout-graceful-shutdown", "30"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    # autoheal restarts this container when its HEALTHCHECK reports unhealthy.
+    # `restart: unless-stopped` only fires on process EXIT, so a wedged-but-alive
+    # process (CPU-pinned event loop, deadlock, stuck keepalive) would stay broken
+    # without this — the autoheal sidecar closes that gap.
+    labels:
+      - "autoheal=true"
+    mem_limit: 1500m
+    memswap_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  worker:
+    image: ${VECTORIA_IMAGE:-voidkey/vectoria:latest}
+    env_file: ${ENV_FILE:-.env.prod}
+    command: ["python", "-m", "worker"]
+    # Two replicas so a burst of uploads doesn't queue behind one serial
+    # worker. Dequeue uses FOR UPDATE SKIP LOCKED, so replicas never claim the
+    # same task. Declared here (not `--scale`) because deploy.sh's `up` would
+    # otherwise scale back to 1. Override with WORKER_REPLICAS on smaller hosts.
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+    expose: []
+    healthcheck:
+      test: ["CMD-SHELL", "[ -f /tmp/worker-heartbeat ] && [ $$(( $$(date +%s) - $$(cat /tmp/worker-heartbeat) )) -lt 120 ]"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    # See app service: autoheal restarts this worker when its heartbeat
+    # healthcheck goes stale (hung handler) — a hang doesn't exit, so the
+    # restart policy alone would leave the queue silently undrained.
+    labels:
+      - "autoheal=true"
+    mem_limit: 4g
+    memswap_limit: 6g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # Watches all containers labelled `autoheal=true` and `docker restart`s any
+  # that report unhealthy. This is the recovery mechanism for HANGS (unhealthy
+  # but still running); process EXITS are already handled by restart:unless-stopped.
+  # Needs the docker socket (host-root-equivalent) — acceptable on this dedicated,
+  # single-tenant box. AUTOHEAL_START_PERIOD avoids killing a container mid-boot.
+  autoheal:
+    image: willfarrell/autoheal:latest
+    restart: unless-stopped
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: autoheal
+      AUTOHEAL_START_PERIOD: "60"
+      AUTOHEAL_INTERVAL: "15"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

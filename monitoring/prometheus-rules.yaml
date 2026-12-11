@@ -1,0 +1,627 @@
+# =====================================================================
+# Vectoria 告警规则
+# =====================================================================
+#
+# 设计原则：
+#   1. 症状告警，不告原因。告 "用户看到错了"，不告 "CPU 高"
+#      —— 资源高但用户没感知的情况不该起夜。
+#   2. 所有比值型告警都加 "最小流量闸门"，避免低流量时分母接近 0
+#      放大误报（1 次请求失败 = 100% 错误率 → 起夜）。
+#   3. 每条规则都有 `for:` 持续时间，规避重启、GC、冷启动的瞬时抖动。
+#   4. severity 三档，alertmanager 侧按此字段做路由：
+#        critical  立即处理（起夜）
+#        warning   工作时间内看
+#        info      趋势记录，不打扰
+#   5. summary 一句话事实（WeCom 标题），description 给当前值 +
+#      排查路径 + 仪表盘链接。
+#   6. 区分两类告警的生命周期：
+#        level-triggered（持续监控）：错误率 / 延迟 / 队列堆积 / 熔断
+#          —— 条件持续真才告，alertmanager 1h 复读防遗忘
+#        edge-triggered（运维 inbox）：死信、需要决策的事件
+#          —— 像邮件，到一次就够。child route 在 alertmanager.yml 里
+#          调长 repeat_interval，避免 "新错误一直来" 的群里幻觉。
+#      新加 alert 时先想清楚是哪类，再决定是否需要 child route。
+#
+# 接入：
+#   prometheus.yaml → rule_files: [/etc/prometheus/rules.yaml]
+#   热重载：curl -XPOST http://prom:9090/-/reload  或 SIGHUP
+#
+# 占位符：
+#   下面 description 里的 http://grafana.internal:3000 需要替换成你
+#   实际能被运维外网访问到的 Grafana 域名（WeCom 消息里要能点开）。
+# =====================================================================
+
+groups:
+
+  # -------------------------------------------------------------------
+  # 可观测性兜底：抓取失败（最重要，必须最先触发）
+  # -------------------------------------------------------------------
+  # 进程死了 / 端口不通 / 容器重启中 → Prometheus 抓不到指标
+  # → 其它所有基于指标的告警都 "沉默" 了。必须用 up == 0 兜底，
+  # 否则服务全挂你看到的是 "一片绿"。
+  - name: vectoria.availability
+    rules:
+
+      - alert: VectoriaApiAbsent
+        expr: up{job="vectoria-app"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: vectoria
+          component: api
+        annotations:
+          summary: "[{{ $externalLabels.env }}] API 实例抓取失败（/metrics 无响应）"
+          description: |
+            vectoria-app 的 /metrics 端点连续 2 分钟无响应。
+            可能原因：
+              • 进程崩溃 / OOM / 被 kill
+              • 容器在重启循环
+              • Prometheus 到 app 的网络断了
+            排查：docker ps | grep vectoria-app；docker logs vectoria-app-1 | tail -200
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+      - alert: VectoriaWorkerAbsent
+        # worker 走 DNS 发现：容器全没了时 target 列表为空、up 序列消失，
+        # `up == 0` 不会触发，所以补一个 absent() 分支兜底。
+        expr: up{job="vectoria-worker"} == 0 or absent(up{job="vectoria-worker"})
+        for: 2m
+        labels:
+          severity: critical
+          service: vectoria
+          component: worker
+        annotations:
+          summary: "[{{ $externalLabels.env }}] Worker 实例抓取失败（/metrics 无响应）"
+          description: |
+            vectoria-worker 的 /metrics 连续 2 分钟无响应。
+            警告：此时队列会无声堆积，RSS/OOM 等兜底告警全部失效。
+            实例：{{ $labels.instance }}（为空表示一个 worker 都没发现）
+            排查：docker ps | grep vectoria-worker；docker logs <对应容器> | tail -200
+            看是否 OOM、段错误、Python 异常栈。
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+  # -------------------------------------------------------------------
+  # API（RED：错误率 / 延迟 / 客户端错误）
+  # -------------------------------------------------------------------
+  # 数据源 prometheus_fastapi_instrumentator，per-handler 拆分。
+  # /metrics 和 /health* 排除（健康检查噪音）。
+  - name: vectoria.api
+    rules:
+
+      - alert: VectoriaApiServerErrorRate
+        # 5xx 比例 >5% 持续 5 分钟，且该 handler 至少 0.1 req/s
+        # （5 分钟窗口内 ≥ ~30 请求）。低流量时不报 —— 1 次 500
+        # = 100% 错误率这种毛刺不该把人叫醒。
+        expr: |
+          (
+            sum by (handler) (rate(http_requests_total{status=~"5..",handler!~"/metrics|/health.*"}[5m]))
+            /
+            sum by (handler) (rate(http_requests_total{handler!~"/metrics|/health.*"}[5m]))
+          ) > 0.05
+          and
+          sum by (handler) (rate(http_requests_total{handler!~"/metrics|/health.*"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+          service: vectoria
+          component: api
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 接口 {{ $labels.handler }} 5xx 错误率 {{ $value | humanizePercentage }}"
+          description: |
+            接口：{{ $labels.handler }}
+            当前 5xx 比例：{{ $value | humanizePercentage }}（阈值 5%）
+            用户侧已看到报错。
+            排查顺序：
+              1. worker 日志中查相关 task_type
+              2. Parser / External API 看板是否有对应失败
+              3. 最近是否发版（git log --since=30min）
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+      - alert: VectoriaApiClientErrorSpike
+        # 非 401/404 的 4xx 绝对速率 > 0.5/s 持续 10 分钟。
+        # 典型场景：新客户端传坏 payload / 校验刚变严 / 前端回归。
+        expr: |
+          sum by (handler, status) (rate(http_requests_total{status=~"4..",status!="401",status!="404",handler!~"/metrics|/health.*"}[10m]))
+          > 0.5
+        for: 10m
+        labels:
+          severity: info
+          service: vectoria
+          component: api
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 接口 {{ $labels.handler }} 大量 {{ $labels.status }} 响应"
+          description: |
+            接口：{{ $labels.handler }}
+            状态码：{{ $labels.status }}
+            速率：{{ $value | humanize }} 次/秒
+            服务本身 OK，在拒绝坏请求。通常原因：
+              • 调用方传参不对
+              • 刚上线的校验变严（回归）
+              • 某个客户端版本有 bug
+            401/404 已排除（常规噪音）。
+
+      - alert: VectoriaAuthRejectedUnrecoverable
+        # 续签也救不回来的 401（签名不对 / iss 不对 / 缺 uid / 拿 refresh token
+        # 当 access 用 / 坏 key）持续出现。token_expired 不算——那是前端该自动
+        # 续签的正常情况，只在仪表盘看趋势。
+        # 用户侧表现：创建知识库等第一步就失败，刷新页面也没用。
+        expr: |
+          sum by (reason) (increase(vectoria_auth_rejections_total{reason!~"token_expired|missing_credentials"}[15m]))
+          > 10
+        for: 15m
+        labels:
+          severity: warning
+          service: vectoria
+          component: api
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 鉴权拒绝 reason={{ $labels.reason }} 持续出现（15 分钟 {{ $value | humanize }} 次）"
+          description: |
+            原因：{{ $labels.reason }}
+            15 分钟内：{{ $value | humanize }} 次（阈值 10）
+            这类 401 用户续签/刷新都无法自愈。排查：
+              • invalid_signature：JWT_SECRET 与账号服务是否一致（换过密钥？）
+              • invalid_issuer：JWT_VALID_ISSUERS 是否包含账号服务的 issuer
+              • wrong_token_type / missing_uid：某个客户端版本带错了 token
+              • invalid_api_key：内部服务的 API key 是否轮换未同步
+            日志：docker logs vectoria-app-1 | grep "auth rejected"
+
+      - alert: VectoriaUploadRejected
+        # 只对 reason="mime_mismatch" 告警 —— 那是唯一"可能是我们的 bug"的拒绝
+        # （sniff 规则误伤某家族 / 客户端后缀错 / 真实跨家族伪造）。10m 内 ≥3 次
+        # 冒头：5 个真实用户踩同一个 sniff bug 到不了 VectoriaApiClientErrorSpike
+        # 的 0.5/s（10m ≥ 300 次）阈值，需要这条更早烧。
+        #
+        # 刻意排除 too_large / too_many_pages / too_many_slides —— 那些是用户传了
+        # 超限文件、API 按 max_upload_bytes / max_pdf_pages 正确拒绝，属于预期行为，
+        # 不是事故，不该 page 人（历史上这条 100% 的触发都是 too_many_pages 噪音）。
+        # 这三类仍计入 vectoria_upload_rejected_total，在 Grafana 看趋势即可；
+        # 真要调高 limit 是产品决策，不是告警事件。
+        #
+        # 与 dead-task / digest 那一路（管线内失败）正交：管线那边告警是"已建 doc
+        # 后处理失败"，这个告警是"上传当场拒，没建 doc"——两类失败路径互补。
+        expr: |
+          sum by (claimed_ext) (
+            increase(vectoria_upload_rejected_total{reason="mime_mismatch"}[10m])
+          ) >= 3
+        for: 0m
+        labels:
+          severity: warning
+          service: vectoria
+          component: api
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 上传被拒 mime_mismatch on {{ $labels.claimed_ext }}（{{ $value | humanize }} 次/10m）"
+          description: |
+            过去 10 分钟有 {{ $value | humanize }} 个上传因 mime_mismatch 被 4xx 拒。
+            声明扩展名：{{ $labels.claimed_ext }}
+            sniff 检测到的字节家族与后缀不符，三种可能：
+              • sniff 规则对该家族有 bug → 拿文件复现修
+              • 客户端传了错的后缀 → 反馈用户
+              • 真实跨家族伪造（detected=executable 等）→ 拦得对
+            排查具体文件名（cardinality 没法上 metric，只能从日志取）：
+              docker logs vectoria-app-1 --since 30m | grep upload_rejected
+
+      - alert: VectoriaApiLatencyHigh
+        # p95 > 30s 持续 5 分钟。30s 对齐 ingest_wait_timeout_seconds
+        # （见 config.py），按最慢的 ingest 接口调。纯查询服务可调严到 5s。
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (handler, le) (rate(http_request_duration_seconds_bucket{handler!~"/metrics|/health.*"}[5m]))
+          ) > 30
+        for: 5m
+        labels:
+          severity: warning
+          service: vectoria
+          component: api
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 接口 {{ $labels.handler }} p95 延迟 {{ $value | humanizeDuration }}"
+          description: |
+            接口：{{ $labels.handler }}
+            当前 p95：{{ $value | humanizeDuration }}（阈值 30s）
+            95% 请求中最慢那 5% 已经超过 30 秒。排查顺序：
+              1. 队列深度（vectoria_queue_depth）是否堆积
+              2. 外部 API p95（MinerU / embedding / vision）
+              3. Parser p95 各引擎
+              4. DB / 向量库延迟
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+  # -------------------------------------------------------------------
+  # 文档入库（端到端结果）
+  # -------------------------------------------------------------------
+  - name: vectoria.documents
+    rules:
+
+      - alert: VectoriaDocumentFailureRate
+        # 双闸门，专打"系统性入库失败"，不再被坏输入和小分母带偏：
+        #   1. 分子只数 parse_error + indexing_error —— 真正该查的"意外失败"。
+        #      刻意排除 empty_content / too_large（设计内终态，不重试）和
+        #      permanent（黑名单/反爬/SSL 不可达等内容固有不可解，系统已正确
+        #      放弃）。老规则用 outcome!="completed" 把这些良性 outcome 全算成
+        #      失败 —— 这是历史误报的主因（如几个 d.school 死信顶到 77.7%）。
+        #   2. 比率 >20%（分母=全部 outcome）挡高流量误报：100 篇里 6 个
+        #      parse_error 是 6%，不该烧。
+        #   3. 绝对失败数 ≥5/10m 挡低流量小分母：本实例中位数才 ~3 篇/10m，
+        #      1 个坏 doc = 33% 但只有 1 个，不该烧；真出系统性故障（embedding
+        #      挂了 → indexing_error 暴涨）会迅速越过 5 这条线。
+        # 两条都满足才告 —— 高流量靠比率收，低流量靠绝对数收。
+        expr: |
+          (
+            sum(increase(vectoria_documents_total{outcome=~"parse_error|indexing_error"}[10m]))
+            /
+            sum(increase(vectoria_documents_total[10m]))
+          ) > 0.2
+          and
+          sum(increase(vectoria_documents_total{outcome=~"parse_error|indexing_error"}[10m])) >= 5
+        for: 10m
+        labels:
+          severity: warning
+          service: vectoria
+          component: documents
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 文档入库意外失败率 {{ $value | humanizePercentage }}"
+          description: |
+            过去 10 分钟 parse_error + indexing_error 占比 {{ $value | humanizePercentage }}
+            （阈值 20%，且这两类绝对数已 ≥5）。这条只数"意外失败"：
+              • parse_error → Parser 抛异常
+              • indexing_error → embedding / 向量写入失败
+            已排除的良性 outcome（不计入、不告警，Grafana 仍可看）：
+              • empty_content → 解析成功但无可抽取内容（扫描版 PDF 等）
+              • too_large → 上游文件超 max_content_chars
+              • permanent → 内容固有不可解(黑名单/反爬/SSL 不可达),系统已正确放弃
+            排查顺序：embedding/向量库是否健康 → 某 Parser 引擎错误率
+            （见 VectoriaParseErrorRate）→ 最近是否发版。
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+      - alert: VectoriaParseEmptyRate
+        # 某引擎空结果比例 >30% 持续 10 分钟。
+        # 闸门 >0.01 parses/s 避免冷门引擎误报。
+        expr: |
+          (
+            sum by (engine) (rate(vectoria_parse_empty_total[10m]))
+            /
+            sum by (engine) (rate(vectoria_parse_duration_seconds_count[10m]))
+          ) > 0.3
+          and
+          sum by (engine) (rate(vectoria_parse_duration_seconds_count[10m])) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+          service: vectoria
+          component: parser
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 解析引擎 {{ $labels.engine }} 空结果率 {{ $value | humanizePercentage }}"
+          description: |
+            引擎：{{ $labels.engine }}
+            空结果率：{{ $value | humanizePercentage }}（阈值 30%）
+            注意：不是报错，是 "解析成功但没东西可提取"。常见原因：
+              • pdfium：扫描版 PDF 缺 OCR，应走 paddle/mineru
+              • ocr-native：rapidocr 模型或语言配置不匹配
+              • url handler：通用页面没有可抽取正文（SPA、视频播放器、纯图）。
+                已知 hopeless 的 host（bilibili/douyin/larksuite 等）已经被
+                parsers/url/_blacklist.py 拦在前面转成 PermanentParseError，
+                走到这里说明该模式还没被识别 —— 考虑加进 blacklist。
+              • Office：受密码保护，mammoth/python-pptx 悄悄吞掉
+
+  # -------------------------------------------------------------------
+  # 队列健康
+  # -------------------------------------------------------------------
+  - name: vectoria.queue
+    rules:
+
+      - alert: VectoriaQueueBacklogGrowing
+        # 每个 worker 副本都从 DB 采样同一份队列数据，max 去掉 instance 维度，
+        # 多副本时不会一份积压报 N 条。
+        expr: max by (task_type) (vectoria_queue_depth) > 50
+        for: 5m
+        labels:
+          severity: warning
+          service: vectoria
+          component: queue
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 队列 {{ $labels.task_type }} 积压 {{ $value }} 条"
+          description: |
+            task_type={{ $labels.task_type }} 待处理任务已 {{ $value }} 条
+            并持续 5 分钟（阈值 50）。Worker 处理不过来或卡住。
+            排查顺序：
+              1. Worker 是否健康（VectoriaWorkerAbsent 应先报）
+              2. Worker RSS 是否逼近上限
+              3. 外部 API 熔断器是否开启
+              4. 是否突发流量，需要扩容
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+      - alert: VectoriaQueueTaskAging
+        expr: max by (task_type) (vectoria_queue_oldest_age_seconds) > 600
+        for: 2m
+        labels:
+          severity: warning
+          service: vectoria
+          component: queue
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 队列 {{ $labels.task_type }} 最老任务已等 {{ $value | humanizeDuration }}"
+          description: |
+            task_type={{ $labels.task_type }} 队头任务已等 {{ $value | humanizeDuration }}
+            （阈值 10 分钟）。正常任务秒级完成，出现老任务意味着：
+              • Worker 卡死（subprocess 挂起）
+              • 资源饥饿（heavy 档的 docling / mineru 跑飞）
+              • 任务本身过大（打量看 max_content_chars）
+
+      - alert: VectoriaDeadTaskAccumulating
+        # 按 (source, task_type) 聚合，不按 task_id —— 一个坏来源 = 一条告警。
+        # 之前 expr 是 `vectoria_queue_dead_tasks > 0`，每条 dead task 一个
+        # series，同一个 URL 的 N 个死信就炸成 N 条 series。它们 group_by
+        # (alertname,severity) 归到同一组，但每来一条新 series 就让
+        # alertmanager 的 group_interval(5m) 把整组重发一次 —— 这才是
+        # "同一链接刷屏 + 一小时发好几遍" 的真因（不是 repeat_interval）。
+        # count by 把同源折叠成单一稳定 series：组成员不再抖动，96h child
+        # route 的 repeat_interval 才真正生效 → 每个来源只推一次。
+        # 内层 max 先按 task_id 折叠各 worker 副本的重复 series，否则 N 个副本
+        # 会把死信数算成 N 倍。
+        expr: |
+          count by (source, task_type) (
+            max by (task_id, source, task_type) (vectoria_queue_dead_tasks)
+          ) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: vectoria
+          component: queue
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 死信 {{ $labels.task_type }}: {{ $labels.source }}（{{ $value | humanize }} 个）"
+          # Edge-triggered alert：聚合后每个 source 一条 series → 一条告警。
+          # alertmanager child route 把 repeat_interval 拉到 96h，所以这条
+          # 只会推一次。description 必须自洽 —— 第一条信息就要让运维知道
+          # 默认动作（不动）；具体 task_id 用下面的 SQL 现查（聚合后 metric
+          # 上没有 task_id 标签，故不在告警正文内联，改为可复制的查询）。
+          description: |
+            来源: {{ $labels.source }}
+            该来源已耗尽重试的死信任务数: {{ $value | humanize }}
+            retry_dead_docs 的 cap 已经把这些 doc 排除在 auto-retry 之外，
+            dead 行留作 cap 证据，告警 24h 后随 metric 自动消失。
+
+            默认动作：不动。需要介入时，先列出这些 task_id：
+              SELECT id, attempts, updated_at FROM tasks
+              WHERE source='{{ $labels.source }}' AND status='dead';
+            下面两条 SQL 是 escape hatch（把 :id 换成上面查到的具体值）：
+              • 若失败明显是临时（外部 API 当时抖动、worker 当时挂）→ 重入队：
+                  UPDATE tasks SET status='pending',attempts=0 WHERE id=':id';
+              • 极少需要：彻底清掉（会让同 doc 重新进入 auto-retry 池，慎用）：
+                  DELETE FROM tasks WHERE id=':id';
+
+  # -------------------------------------------------------------------
+  # Worker 资源
+  # -------------------------------------------------------------------
+  - name: vectoria.worker
+    rules:
+
+      - alert: VectoriaWorkerRssNearLimit
+        # RSS > 上限 80% 持续 2 分钟 —— 运维的 "提前预警"，避免
+        # 用户真正看到 worker 重启。
+        # on(instance) 按实例匹配（多 worker 部署不会 many-to-many）。
+        # 仅在配了 WORKER_RSS_LIMIT_BYTES 时触发（cap=0 时静默，
+        # 因为 `> 0` 过滤掉了未配置的样本；见 config.py）。
+        expr: |
+          vectoria_worker_rss_bytes
+          / on(instance) vectoria_worker_rss_limit_bytes > 0.8
+          and on(instance) vectoria_worker_rss_limit_bytes > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: vectoria
+          component: worker
+        annotations:
+          summary: "[{{ $externalLabels.env }}] Worker RSS 已达上限 {{ $value | humanizePercentage }}"
+          description: |
+            Worker 内存占用：上限的 {{ $value | humanizePercentage }}（阈值 80%）
+            再一次大解析就会自动 self-kill 重启。可能原因：
+              • 正在解析大文件（看 parse_duration p95）
+              • Parser 内存泄漏（RSS 持续爬升，不随任务完成下降）
+              • 上限配太紧，与当前流量不匹配
+            仪表盘：http://grafana.internal:3000/d/vectoria-core
+
+      - alert: VectoriaWorkerRssKillsOngoing
+        # 任何 1 小时内的自杀事件都要看。自杀是兜底机制，不应常发。
+        # for: 1m 让 alertmanager 聚合窗口（group_wait=30s）能稳定抓到。
+        expr: increase(vectoria_worker_rss_kills_total[1h]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: vectoria
+          component: worker
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 过去 1 小时 Worker 因 RSS 自杀 {{ $value | humanize }} 次"
+          description: |
+            Worker 触发 RSS 上限自杀 {{ $value | humanize }} 次。
+            自杀是最后防线，常规不该发。可能原因：
+              • 内存上限配太紧，跟不上当前流量
+              • 某个 task_type 泄漏（看自杀前的 task_duration 分布）
+            彻底定位需要结合 worker 日志 + task_id 对应的输入。
+
+  # -------------------------------------------------------------------
+  # 外部依赖
+  # -------------------------------------------------------------------
+  - name: vectoria.external
+    rules:
+
+      - alert: VectoriaCircuitOpen
+        # circuit_state: 0=closed, 1=half_open, 2=open。
+        # 持续 1 分钟 open 意味着自动恢复探测连续失败。
+        expr: vectoria_circuit_state == 2
+        for: 1m
+        labels:
+          severity: critical
+          service: vectoria
+          component: external
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 熔断器 {{ $labels.name }} 已打开"
+          description: |
+            {{ $labels.name }} 熔断器打开，下游调用全部快速失败，
+            直到自动半开探测连续成功后才会关闭。
+
+            默认动作：不动，等自动恢复。熔断器是自愈机制，下次有调用进来时会
+            自动半开探测，对方恢复后会自己关闭。期间依赖 {{ $labels.name }}
+            的业务功能残缺。
+
+            介入触发条件：
+              • 对方真的没挂（curl 通 / dashboard 正常）→ 我们误判了 → 看
+                vectoria_external_api_calls_total{api="{{ $labels.name }}"}
+                的 status 分布，调熔断阈值或修客户端逻辑
+              • 对方挂了超过 30 分钟还没自动恢复 → 联系上游/换备份链路
+
+      - alert: VectoriaExternalAPIErrorRate
+        # 外部 API 失败率 > 10% 持续 5 分钟，闸门 >0.05/s
+        # （5 分钟 ≥15 次调用）。再恶化会触发 VectoriaCircuitOpen。
+        # circuit_breaker._observe 只打 status ∈ {ok, error, circuit_open}，
+        # 所以"失败"定义为 !="ok"（error + circuit_open 都算）。
+        expr: |
+          (
+            sum by (api) (rate(vectoria_external_api_calls_total{status!="ok"}[5m]))
+            /
+            sum by (api) (rate(vectoria_external_api_calls_total[5m]))
+          ) > 0.1
+          and
+          sum by (api) (rate(vectoria_external_api_calls_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: vectoria
+          component: external
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 外部 API {{ $labels.api }} 失败率 {{ $value | humanizePercentage }}"
+          description: |
+            外部 API：{{ $labels.api }}
+            失败率：{{ $value | humanizePercentage }}（阈值 10%）
+            持续恶化会触发熔断器，届时该功能完全失败。
+            status 拆分：error = 下游抛异常；circuit_open = 熔断器已打开导致 fail-fast。
+            具体报错去 worker 日志里搜 api={{ $labels.api }}。
+
+  # -------------------------------------------------------------------
+  # 解析器
+  # -------------------------------------------------------------------
+  # observe_parse（infra/metrics.py）产生 status ∈
+  # {ok, error, timeout, circuit_open}。error 和 timeout 分开告警：
+  # timeout 多了通常是上游文件有问题或子进程卡死，和普通异常处理路径不同。
+  - name: vectoria.parser
+    rules:
+
+      - alert: VectoriaParseErrorRate
+        # status="error" 不含 timeout（timeout 单列），所以这条
+        # 真的就是 "Parser 抛异常" 的比例。
+        expr: |
+          (
+            sum by (engine) (rate(vectoria_parse_duration_seconds_count{status="error"}[10m]))
+            /
+            sum by (engine) (rate(vectoria_parse_duration_seconds_count[10m]))
+          ) > 0.2
+          and
+          sum by (engine) (rate(vectoria_parse_duration_seconds_count[10m])) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+          service: vectoria
+          component: parser
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 解析引擎 {{ $labels.engine }} 错误率 {{ $value | humanizePercentage }}"
+          description: |
+            引擎：{{ $labels.engine }}
+            错误率：{{ $value | humanizePercentage }}（阈值 20%）
+            区别于空结果 —— 这条是 Parser 抛异常。
+            排查：
+              • engine={{ $labels.engine }} 最近处理过的文件类型
+              • 相关依赖版本是否有更新
+              • worker 日志里的完整异常栈
+
+      - alert: VectoriaParseTimeoutSpike
+        # 15 分钟内超过 2 次隔离池超时（>2 意味着至少 3 次）。
+        # 单次偶发超时池会自动重建恢复，不告警；频繁超时通常是
+        # 上游文件畸形或某个引擎的内部逻辑卡死。
+        expr: increase(vectoria_parse_duration_seconds_count{status="timeout"}[15m]) > 2
+        for: 5m
+        labels:
+          severity: warning
+          service: vectoria
+          component: parser
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 解析 {{ $labels.engine }} 超时频发（{{ $value | humanize }} 次/15 分）"
+          description: |
+            引擎：{{ $labels.engine }}
+            15 分钟内超时：{{ $value | humanize }} 次（阈值 >2）
+            这些解析调用超过 parser_timeout（默认 120s）被强杀。
+            子进程池已自动重建，但对应文档在用户侧是失败的。
+            常见原因：
+              • 文件过大或畸形（PDF 内嵌奇葩资源、损坏的 Office 文件）
+              • docling / mineru 内部卡死
+              • 系统资源紧张（CPU 打满导致所有解析都慢）
+
+  # -------------------------------------------------------------------
+  # 限流 / Redis
+  # -------------------------------------------------------------------
+  - name: vectoria.ratelimit
+    rules:
+
+      - alert: VectoriaRateLimitDegraded
+        # 持续 local_fallback → Redis 连不上，每 worker 独立限流。
+        # 业务不报错（fail-open），但跨 worker 协调丢失，
+        # 高流量下更容易被 CDN 封。
+        expr: |
+          sum(rate(vectoria_ratelimit_checks_total{result="local_fallback"}[5m]))
+          > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: vectoria
+          component: ratelimit
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 限流器降级为进程内桶（Redis 不可达）"
+          description: |
+            Redis 已连不上 >5 分钟，每个 worker 在独立限流。
+            业务不报错（fail-open），但：
+              • 跨 worker 协调丢失（总并发会翻倍）
+              • 重流量下被 CDN 封的概率上升
+            排查：docker ps | grep redis；检查 limits.aio 存储 URL 配置。
+
+      - alert: VectoriaRateLimitBlockedSpike
+        # 持续 blocked 说明某 CDN（xhs/qpic/pbs.twimg）在节流我们。
+        # 口径：一次"逻辑请求被拒"记一条；图片 gate 在等待期间的反复重试记在
+        # result="wait_poll" 而不是这里（见 infra/ratelimit.acquire 的
+        # denied_result），所以这条不会随退避节奏变化，阈值是稳的。
+        # 它衡量的是"有多拥挤"，不是"丢了多少"——真实内容损失看
+        # VectoriaUrlImagesDropped，排查时先看那条，别按这条的数量估损失。
+        expr: |
+          sum by (key) (rate(vectoria_ratelimit_checks_total{result="blocked"}[10m]))
+          > 0.1
+        for: 10m
+        labels:
+          severity: info
+          service: vectoria
+          component: ratelimit
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 限流 key={{ $labels.key }} 频繁被阻（{{ $value | humanize }}/秒）"
+          description: |
+            限流 key：{{ $labels.key }}
+            被阻速率：{{ $value | humanize }}/秒（阈值 0.1/s）
+            桶拥挤本身不等于丢图：_gate 会等到 _GATE_WAIT_BUDGET_S 再放弃。
+            先查 vectoria_url_images_dropped_total 确认是否真有损失；
+            只有它同时在涨，才考虑调 parsers/url/_handlers.py 里的
+            per-domain rate 或等待预算。
+
+      - alert: VectoriaUrlImagesDropped
+        # 每条 = 一张永久丢失的图：不会重取，文档照样 completed。
+        # 与上面的 blocked 不同，这里非 0 就是实打实的内容损失。
+        expr: |
+          sum by (key, reason) (rate(vectoria_url_images_dropped_total[10m]))
+          > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: vectoria
+          component: url_images
+        annotations:
+          summary: "[{{ $externalLabels.env }}] 图片被丢弃 key={{ $labels.key }} reason={{ $labels.reason }}（{{ $value | humanize }}/秒）"
+          description: |
+            丢弃速率：{{ $value | humanize }}/秒，原因：{{ $labels.reason }}
+            这是真实内容损失——图片不会入库，且文档 image_status 仍是 completed，
+            前端看不出少图。
+            reason=rate_limit：等满 _GATE_WAIT_BUDGET_S 仍拿不到令牌。多半是
+            该 CDN 的 per-domain 桶配得太紧，或并发量涨了。先看
+            vectoria_ratelimit_checks_total{result="blocked"} 判断拥挤程度，
+            再决定调桶还是调预算（parsers/url/_handlers.py）。
+            受影响文档需要重新解析才能补回图片。
