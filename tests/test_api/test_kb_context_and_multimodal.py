@@ -155,10 +155,12 @@ def test_pack_kb_context_query_and_balanced_multi_doc_digest():
         ],
     }
 
-    # 1. No-query multi_doc_digest: huge doc must NOT crowd out focused_doc
+    # 1. No-query multi_doc_digest: huge doc must NOT crowd out focused_doc,
+    # AND water-filling redistributes focused_doc's unused share back to huge_doc
+    # so we utilize >80% of the caller's 3000-char budget instead of wasting it!
     digest = pack_kb_context([huge_doc, focused_doc], max_chars=3000, query=None, exclude_decorative=True)
     assert digest["strategy"] == "multi_doc_digest"
-    assert digest["returned_chars"] <= 3000
+    assert 2400 <= digest["returned_chars"] <= 3000
     assert digest["included_doc_count"] == 2
     assert "Mega Industry Report" in digest["content"]
     assert "Quantum Error Correction Brief" in digest["content"]
@@ -194,15 +196,27 @@ async def test_kb_context_endpoint_batches_images_and_hydrates_stable_urls(clien
         patch("api.routes.knowledgebase.get_session") as mock_sess,
         patch("api.routes.images.get_storage", return_value=mock_storage),
     ):
-        session = AsyncMock()
+        s1 = AsyncMock()
         r_kb = MagicMock()
         r_kb.scalar_one_or_none.return_value = kb
         r_docs = MagicMock()
         r_docs.scalars.return_value.all.return_value = [d2, d1]
+        s1.execute = AsyncMock(side_effect=[r_kb, r_docs])
+
+        s2 = AsyncMock()
         r_imgs = MagicMock()
         r_imgs.scalars.return_value.all.return_value = [img1, qr1]
-        session.execute = AsyncMock(side_effect=[r_kb, r_docs, r_imgs])
-        mock_sess.return_value.__aenter__.return_value = session
+        s2.execute = AsyncMock(return_value=r_imgs)
+
+        sessions = [s1, s2]
+
+        def _next_sess():
+            cm = AsyncMock()
+            cm.__aenter__ = AsyncMock(return_value=sessions.pop(0))
+            cm.__aexit__ = AsyncMock(return_value=False)
+            return cm
+
+        mock_sess.side_effect = _next_sess
 
         resp = await client.post(
             "/v1/knowledgebases/kb-1/context",

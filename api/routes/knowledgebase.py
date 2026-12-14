@@ -108,7 +108,16 @@ async def delete_kb(kb_id: str):
         await session.commit()
 
 
-@router.post("/{kb_id}/context", response_model=KBContextResponse)
+@router.post(
+    "/{kb_id}/context",
+    response_model=KBContextResponse,
+    responses=RATE_LIMITED_RESPONSE,
+    dependencies=[Depends(rate_limit(
+        "query",
+        rate=lambda: get_settings().ratelimit_query_per_min,
+        per_seconds=60,
+    ))],
+)
 async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
     """Multi-document budget-aware context packing across a KnowledgeBase.
 
@@ -120,6 +129,9 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
     from api.routes.images import build_image_responses
     from parsers.postprocess import pack_kb_context
 
+    has_query = bool(body.query and body.query.strip())
+
+    # Validate KB exists BEFORE spending any embedding / vector-search call.
     async with get_session() as session:
         kb = (await session.execute(
             select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
@@ -137,12 +149,60 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
             .order_by(Document.created_at.desc())
         )
         if body.doc_ids:
+            # Fetch all requested doc_ids (already capped at 50 by schema) so
+            # caller ordering is honored before max_docs slicing.
             doc_stmt = doc_stmt.where(Document.id.in_(body.doc_ids))
-        candidate_limit = 50 if (body.query and body.query.strip()) else body.max_docs
-        docs = list((await session.execute(doc_stmt.limit(candidate_limit))).scalars().all())
+            docs = list((await session.execute(doc_stmt)).scalars().all())
+        else:
+            candidate_limit = 50 if has_query else body.max_docs
+            docs = list((await session.execute(doc_stmt.limit(candidate_limit))).scalars().all())
 
-        db_images_by_doc: dict[str, list[DocumentImage]] = {}
-        if docs:
+    # Optional KB-wide semantic retrieval boost (includes multimodal image chunks).
+    raw_hits: list[dict] = []
+    if has_query and body.use_retrieval and get_settings().enable_indexing and docs:
+        try:
+            from rag.embedder import get_embedder
+            embedder = get_embedder()
+            q_emb = await embedder.embed(body.query.strip())
+            async with await PgVectorStore.create() as store:
+                hits = await store.vector_search(q_emb, kb_id, top_k=30)
+            raw_hits = [
+                {
+                    "doc_id": h.doc_id,
+                    "content": h.content,
+                    "score": h.score,
+                    "parent_id": h.parent_id,
+                }
+                for h in hits
+            ]
+        except Exception:
+            logger.warning(
+                "pack_kb_context: vector retrieval fallback to lexical for kb=%s",
+                kb_id, exc_info=True,
+            )
+
+    # Pull in any vector-retrieved older docs not in the recent-50 window,
+    # then batch-load all DocumentImage rows for the final candidate set.
+    db_images_by_doc: dict[str, list[DocumentImage]] = {}
+    if docs:
+        async with get_session() as session:
+            if raw_hits and not body.doc_ids:
+                seen_ids = {d.id for d in docs}
+                missing_hit_ids = [
+                    h["doc_id"] for h in raw_hits
+                    if h["doc_id"] not in seen_ids
+                ]
+                if missing_hit_ids:
+                    extra_docs = list((await session.execute(
+                        select(Document).where(
+                            Document.kb_id == kb_id,
+                            Document.kind == "document",
+                            Document.status == "completed",
+                            Document.id.in_(missing_hit_ids),
+                        )
+                    )).scalars().all())
+                    docs.extend(extra_docs)
+
             doc_id_list = [d.id for d in docs]
             img_rows = (await session.execute(
                 select(DocumentImage)
@@ -153,42 +213,13 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
                 db_images_by_doc.setdefault(img.doc_id, []).append(img)
 
     # Preserve caller-supplied doc_ids order when no query re-ranks them.
-    if body.doc_ids and not (body.query and body.query.strip()):
+    if body.doc_ids and not has_query:
         order_map = {did: i for i, did in enumerate(body.doc_ids)}
         docs.sort(key=lambda d: order_map.get(d.id, len(order_map)))
+        docs = docs[:body.max_docs]
 
-    # Optional KB-wide semantic retrieval boost (includes multimodal image chunks).
-    retrieved_chunks: list[dict] = []
-    if (
-        body.query
-        and body.query.strip()
-        and body.use_retrieval
-        and docs
-        and get_settings().enable_indexing
-        and any(d.index_status == "completed" for d in docs)
-    ):
-        try:
-            from rag.embedder import get_embedder
-            embedder = get_embedder()
-            q_emb = await embedder.embed(body.query.strip())
-            async with await PgVectorStore.create() as store:
-                hits = await store.vector_search(q_emb, kb_id, top_k=30)
-            allowed_ids = {d.id for d in docs}
-            retrieved_chunks = [
-                {
-                    "doc_id": h.doc_id,
-                    "content": h.content,
-                    "score": h.score,
-                    "parent_id": h.parent_id,
-                }
-                for h in hits
-                if h.doc_id in allowed_ids
-            ]
-        except Exception:
-            logger.warning(
-                "pack_kb_context: vector retrieval fallback to lexical for kb=%s",
-                kb_id, exc_info=True,
-            )
+    allowed_ids = {d.id for d in docs}
+    retrieved_chunks = [h for h in raw_hits if h["doc_id"] in allowed_ids]
 
     doc_inputs: list[dict] = []
     for d in docs:

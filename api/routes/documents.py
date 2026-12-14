@@ -1199,7 +1199,16 @@ async def get_document_structure(
     )
 
 
-@router.post("/{kb_id}/documents/{doc_id}/context", response_model=DocumentContextResponse)
+@router.post(
+    "/{kb_id}/documents/{doc_id}/context",
+    response_model=DocumentContextResponse,
+    responses=RATE_LIMITED_RESPONSE,
+    dependencies=[Depends(rate_limit(
+        "query",
+        rate=lambda: get_settings().ratelimit_query_per_min,
+        per_seconds=60,
+    ))],
+)
 async def pack_document_context(
     kb_id: str,
     doc_id: str,

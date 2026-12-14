@@ -777,9 +777,10 @@ def compute_document_profile(
     page_count: int | None = None,
     images: list[dict[str, Any]] | None = None,
     image_status: str = "",
+    _already_cleaned: bool = False,
 ) -> dict[str, Any]:
     """Build a deterministic, zero-LLM-cost profile of a document."""
-    cleaned = clean_markdown(markdown, source_type=source_type)
+    cleaned = markdown if _already_cleaned else clean_markdown(markdown, source_type=source_type)
     plain = markdown_to_plain_text(cleaned)
     lang = detect_language(plain)
     sections = extract_sections(cleaned, images)
@@ -914,7 +915,15 @@ def _compress_section_text(text: str, budget: int) -> str:
             used += len(p) + 2
 
     selected_idx.sort()
-    rendered = "\n\n".join(paragraphs[i] for i in selected_idx)
+    chosen = [paragraphs[i] for i in selected_idx]
+    # If only the heading/first paragraph fit (e.g. body is one long paragraph
+    # exceeding the section budget), fill the remaining budget with a trimmed
+    # excerpt so sections never collapse into bare headings with zero body text.
+    if len(selected_idx) == 1 and len(paragraphs) > 1:
+        rem = budget - used - 2
+        if rem >= 30:
+            chosen.append(paragraphs[1][: max(1, rem - 1)].rstrip() + "…")
+    rendered = "\n\n".join(chosen)
     if len(rendered) > budget:
         return rendered[: max(0, budget - 1)].rstrip() + "…"
     return rendered
@@ -929,6 +938,7 @@ def pack_context(
     images: list[dict[str, Any]] | None = None,
     exclude_decorative: bool = True,
     retrieved_chunks: list[dict[str, Any]] | None = None,
+    _already_cleaned: bool = False,
 ) -> dict[str, Any]:
     """Pack a document into a bounded, downstream-ready context bundle.
 
@@ -944,7 +954,7 @@ def pack_context(
     Returned ``images`` are filtered (decorative excluded when requested) and
     aligned to the included sections so downstream never receives orphan images.
     """
-    cleaned = clean_markdown(markdown, source_type=source_type)
+    cleaned = markdown if _already_cleaned else clean_markdown(markdown, source_type=source_type)
     outline = extract_outline(cleaned)
     all_images = list(images or [])
     if exclude_decorative:
@@ -1208,6 +1218,7 @@ def pack_kb_context(
             page_count=d.get("page_count"),
             images=imgs,
             image_status=d.get("image_status") or "",
+            _already_cleaned=True,
         )
         prepared.append({
             **d,
@@ -1278,6 +1289,7 @@ def pack_kb_context(
                 source_type=d.get("source_type") or "",
                 images=d.get("images"),
                 exclude_decorative=exclude_decorative,
+                _already_cleaned=True,
             )
             blocks.append(f"{hdr}\n\n{packed['content']}")
             doc_summaries.append({
@@ -1320,13 +1332,34 @@ def pack_kb_context(
         weights = [max(s, 0.5) for _, s in selected]
     else:
         weights = [math.sqrt(max(1, len(d["_cleaned"]))) for d, _ in selected]
-    total_w = sum(weights) or 1.0
+
+    # Water-filling budget allocation: docs shorter than their proportional
+    # share take only their actual length, redistributing surplus budget to
+    # longer docs so the caller's max_chars isn't wasted.
+    doc_lens = [len(d["_cleaned"]) for d, _ in selected]
+    allocations: list[int] = [0] * len(selected)
+    remaining_indices = list(range(len(selected)))
+    remaining_budget = usable_budget
+    while remaining_indices and remaining_budget > 0:
+        rem_w = sum(weights[i] for i in remaining_indices) or 1.0
+        settled: list[int] = []
+        for i in remaining_indices:
+            share = max(160, int(remaining_budget * (weights[i] / rem_w)))
+            if doc_lens[i] <= share:
+                allocations[i] = doc_lens[i]
+                remaining_budget = max(0, remaining_budget - doc_lens[i])
+                settled.append(i)
+        if not settled:
+            for i in remaining_indices:
+                allocations[i] = max(160, int(remaining_budget * (weights[i] / rem_w)))
+            break
+        remaining_indices = [i for i in remaining_indices if i not in settled]
 
     blocks = []
     doc_summaries = []
     all_images = []
-    for (d, _), hdr, w in zip(selected, headers, weights):
-        doc_budget = max(160, int(usable_budget * (w / total_w)))
+    for i, ((d, _), hdr) in enumerate(zip(selected, headers)):
+        doc_budget = max(160, allocations[i])
         packed = pack_context(
             d["_cleaned"],
             max_chars=doc_budget,
@@ -1335,6 +1368,7 @@ def pack_kb_context(
             images=d.get("images"),
             exclude_decorative=exclude_decorative,
             retrieved_chunks=d["_chunks"] if has_query_hit else None,
+            _already_cleaned=True,
         )
         blocks.append(f"{hdr}\n\n{packed['content']}")
         doc_summaries.append({
