@@ -6,8 +6,9 @@ A lightweight RAG (Retrieval-Augmented Generation) backend service built with Fa
 
 - **Multi-format document ingestion** — PDF, DOCX, PPTX, XLSX, CSV, Markdown, plain text, images, audio (transcribed via Volcengine ASR or any OpenAI-compatible transcription endpoint), and URLs
 - **Async document processing** — persistent PG-backed task queue with status tracking, auto-retry, and separate worker process (no Redis needed)
-- **Image extraction & vision** — automatically extracts images from documents, stores them in S3-compatible object storage, and optionally describes them via vision LLM
-- **Hybrid search** — combines vector similarity search with BM25 keyword search via Reciprocal Rank Fusion
+- **Image extraction, structured vision & multimodal RAG** — automatically extracts images from documents, stores them in S3-compatible object storage, describes them in the caller's requested language (`X-Language` / `language` param) with structured `category` + original-language `verbatim_text`, deduplicates via tenant-scoped pHash cache, and indexes usable image semantics into pgvector
+- **Structured views & budget-aware context packing** — deterministic post-parse cleaning, canonical `image://{index}` anchors, `GET .../structure` (with PPTX speaker notes & ASR timestamped segments), single-doc `POST .../documents/{doc_id}/context`, multi-doc `POST .../knowledgebases/{kb_id}/context`, and staged ingestion profiles (`full` / `fast` / `metadata_only`) with on-demand `POST .../enrich`
+- **Hybrid search** — combines vector similarity search with CJK-friendly `pg_trgm` keyword search via Reciprocal Rank Fusion
 - **Modular RAG pipeline** — Query Rewrite → Retrieve → Fusion → Rerank → Context Expand → Generate
 - **OpenAI-compatible** — works with any OpenAI-compatible LLM/embedding endpoint (OpenAI, DeepSeek, Ollama, etc.)
 - **Pluggable parsers** — native Office (mammoth/python-pptx/openpyxl), [PaddleOCR-VL](https://github.com/PaddlePaddle/PaddleOCR) HTTP gateway as primary PDF engine (layout + OCR + tables + formulas), MinerU remote API as PDF fallback B, [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) text-layer fallback, [rapidocr](https://github.com/RapidAI/RapidOCR) for image OCR, [markitdown](https://github.com/microsoft/markitdown) as last resort. Default PDF chain: `[paddle, mineru, pdfium, markitdown]` — failures cascade automatically. Heavy parsers run isolated in subprocesses.
@@ -84,23 +85,28 @@ Parse a file or URL into Markdown without storing it. Returns parsed Markdown al
 ### Knowledge Bases
 
 ```
-POST   /v1/knowledgebases           # create
-GET    /v1/knowledgebases           # list
-DELETE /v1/knowledgebases/{kb_id}   # delete
+POST   /v1/knowledgebases                  # create
+GET    /v1/knowledgebases                  # list
+POST   /v1/knowledgebases/{kb_id}/context  # multi-document budget-aware context packing
+DELETE /v1/knowledgebases/{kb_id}          # delete
 ```
 
 ### Documents
 
 ```
-POST   /v1/knowledgebases/{kb_id}/documents/file       # ingest an uploaded file (multipart)
-POST   /v1/knowledgebases/{kb_id}/documents/url        # ingest a web URL
-POST   /v1/knowledgebases/{kb_id}/documents/text       # ingest raw text
-GET    /v1/knowledgebases/{kb_id}/documents            # list
-GET    /v1/knowledgebases/{kb_id}/documents/{doc_id}   # get status
-DELETE /v1/knowledgebases/{kb_id}/documents/{doc_id}   # delete
+POST   /v1/knowledgebases/{kb_id}/documents/file                    # ingest an uploaded file (multipart)
+POST   /v1/knowledgebases/{kb_id}/documents/url                     # ingest a web URL
+POST   /v1/knowledgebases/{kb_id}/documents/text                    # ingest raw text
+GET    /v1/knowledgebases/{kb_id}/documents                         # list
+GET    /v1/knowledgebases/{kb_id}/documents/{doc_id}                # poll status (?include_content=false) or fetch detail
+GET    /v1/knowledgebases/{kb_id}/documents/{doc_id}/structure      # structured sections, speaker notes, timestamps, doc_profile
+POST   /v1/knowledgebases/{kb_id}/documents/{doc_id}/context        # budget-aware single-doc context packing
+POST   /v1/knowledgebases/{kb_id}/documents/{doc_id}/enrich         # idempotently trigger/upgrade parse, vision, or indexing
+POST   /v1/knowledgebases/{kb_id}/documents/{doc_id}/reparse        # re-run parse in place keeping doc_id
+DELETE /v1/knowledgebases/{kb_id}/documents/{doc_id}                # delete
 ```
 
-Document ingestion is asynchronous — the API returns immediately with `status: "queued"`. Poll the single-document endpoint to check progress (`completed` or `failed`).
+Document ingestion is asynchronous — the API returns immediately with `status: "queued"`. Poll `GET .../documents/{doc_id}?include_content=false` for lightweight status + `vision_progress`. Ingest endpoints accept optional `profile=full|fast|metadata_only` and `language` (or `X-Language` / `Accept-Language` headers).
 
 #### Direct upload (presigned)
 
@@ -122,8 +128,8 @@ POST /v1/knowledgebases/{kb_id}/documents/uploads/{upload_id}/complete  # valida
 ### Images
 
 ```
-GET /v1/knowledgebases/{kb_id}/documents/{doc_id}/images                          # list images
-GET /v1/knowledgebases/{kb_id}/documents/{doc_id}/images/{img_id}/presigned-url   # get presigned URL
+GET /v1/knowledgebases/{kb_id}/documents/{doc_id}/images                          # list images (?exclude_decorative=true)
+GET /v1/knowledgebases/{kb_id}/documents/{doc_id}/images/{img_id}                 # stable URL (307 redirect to fresh presigned URL)
 ```
 
 ### Website capture

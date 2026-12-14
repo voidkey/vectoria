@@ -91,6 +91,7 @@
 |------|------|------|--------|
 | POST | `/knowledgebases` | 创建知识库 | 201 |
 | GET | `/knowledgebases` | 列出所有知识库 | 200 |
+| POST | `/knowledgebases/{kb_id}/context` | KB 级多文档预算感知上下文打包（按 `max_chars` + 可选 `query`/`doc_ids` 跨文档分配预算并返回对齐图片） | 200 |
 | DELETE | `/knowledgebases/{kb_id}` | 删除知识库（级联删除所有文档） | 204 |
 
 #### 请求 - KnowledgeBaseCreate
@@ -109,6 +110,20 @@
 | `description` | string | 描述 |
 | `created_at` | string | 创建时间（ISO 8601 格式） |
 
+#### KB 级多文档上下文打包（`POST /knowledgebases/{kb_id}/context`）
+
+将同一知识库下多篇已完成文档（支持 `doc_ids` 指定子集）按总字符预算 `max_chars` 智能打包为一份上下文，避免单篇长文档挤占其他参考素材，并返回带 `doc_id` 归属和 `stable_url` 的对齐图片列表：
+
+| 请求字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `max_chars` | int | `12000` | 总字符上限（500–200000） |
+| `query` | string \| null | `null` | 可选检索意图；命中时按向量+词法+视觉文本相关性加权分配预算（`strategy="query_docs"`），未提供时按 `sqrt(len)` 均衡分配（`strategy="multi_doc_digest"`） |
+| `doc_ids` | string[] \| null | `null` | 可选限定参与打包的文档 ID 列表（最多 50） |
+| `max_docs` | int | `10` | 最多纳入的文档数（1–50） |
+| `exclude_decorative` | bool | `true` | 过滤装饰图/二维码 |
+| `include_images` | bool | `true` | 是否返回对齐图片及实时预签名 URL |
+| `use_retrieval` | bool | `true` | 启用检索时结合 KB 级 pgvector（含多模态图片语义 chunk）加权 |
+
 ---
 
 ### 4. 文档管理
@@ -122,7 +137,7 @@
 | POST | `/knowledgebases/{kb_id}/documents/uploads/{upload_id}/complete` | 直传：校验暂存文件并入库 | 201 |
 | GET | `/knowledgebases/{kb_id}/documents` | 列出知识库下所有文档 | 200 |
 | GET | `/knowledgebases/{kb_id}/documents/{doc_id}` | 查询单个文档状态/详情（支持 `include_content=false` 轻量轮询、`include_source_url=true`、`clean=true`、`plain_text=true`） | 200 |
-| GET | `/knowledgebases/{kb_id}/documents/{doc_id}/structure` | 获取结构化章节视图（含 Slide/Notes、行内 `[image://i]` 锚点、素材画像 `doc_profile`、可选 `exclude_decorative=true`） | 200 |
+| GET | `/knowledgebases/{kb_id}/documents/{doc_id}/structure` | 获取结构化章节视图（含 Slide/Notes、ASR 时间分段 `start_seconds`/`end_seconds`、行内 `[image://i]` 锚点、素材画像 `doc_profile`、可选 `exclude_decorative=true`） | 200 |
 | POST | `/knowledgebases/{kb_id}/documents/{doc_id}/context` | 预算感知上下文打包（按 `max_chars` + 可选 `query` 智能取完整章节或保真浓缩，替代硬截断） | 200 |
 | POST | `/knowledgebases/{kb_id}/documents/{doc_id}/enrich` | 按需补跑/升级异步阶段（`parse` / `vision: standard\|detailed` / `language` / `index`） | 202 |
 | DELETE | `/knowledgebases/{kb_id}/documents/{doc_id}` | 删除文档及其向量数据 | 204 |
@@ -201,6 +216,20 @@
 | `index_status` | string | 索引状态：`pending` / `completed` / `failed` / `skipped`（见下方说明） |
 | `error_msg` | string | 失败时的错误信息 |
 | `created_at` | string | 创建时间（ISO 8601 格式） |
+
+#### KB 级多文档上下文打包（`POST /knowledgebases/{kb_id}/context`）
+
+将同一知识库下多篇已完成文档（支持 `doc_ids` 指定子集）按总字符预算 `max_chars` 智能打包为一份上下文，避免单篇长文档挤占其他参考素材，并返回带 `doc_id` 归属和 `stable_url` 的对齐图片列表：
+
+| 请求字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `max_chars` | int | `12000` | 总字符上限（500–200000） |
+| `query` | string \| null | `null` | 可选检索意图；命中时按向量+词法+视觉文本相关性加权分配预算（`strategy="query_docs"`），未提供时按 `sqrt(len)` 均衡分配（`strategy="multi_doc_digest"`） |
+| `doc_ids` | string[] \| null | `null` | 可选限定参与打包的文档 ID 列表（最多 50） |
+| `max_docs` | int | `10` | 最多纳入的文档数（1–50） |
+| `exclude_decorative` | bool | `true` | 过滤装饰图/二维码 |
+| `include_images` | bool | `true` | 是否返回对齐图片及实时预签名 URL |
+| `use_retrieval` | bool | `true` | 启用检索时结合 KB 级 pgvector（含多模态图片语义 chunk）加权 |
 | `content` | string | 解析后的 Markdown 内容 |
 | `outline` | OutlineItem[] | 文档大纲 |
 | `image_count` | int | 图片数量 |
@@ -218,6 +247,20 @@
 | `index_status` | string | `pending` / `completed` / `failed` / `skipped`（见下方说明） |
 | `error_msg` | string | 错误信息 |
 | `created_at` | string | 创建时间（ISO 8601 格式） |
+
+#### KB 级多文档上下文打包（`POST /knowledgebases/{kb_id}/context`）
+
+将同一知识库下多篇已完成文档（支持 `doc_ids` 指定子集）按总字符预算 `max_chars` 智能打包为一份上下文，避免单篇长文档挤占其他参考素材，并返回带 `doc_id` 归属和 `stable_url` 的对齐图片列表：
+
+| 请求字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `max_chars` | int | `12000` | 总字符上限（500–200000） |
+| `query` | string \| null | `null` | 可选检索意图；命中时按向量+词法+视觉文本相关性加权分配预算（`strategy="query_docs"`），未提供时按 `sqrt(len)` 均衡分配（`strategy="multi_doc_digest"`） |
+| `doc_ids` | string[] \| null | `null` | 可选限定参与打包的文档 ID 列表（最多 50） |
+| `max_docs` | int | `10` | 最多纳入的文档数（1–50） |
+| `exclude_decorative` | bool | `true` | 过滤装饰图/二维码 |
+| `include_images` | bool | `true` | 是否返回对齐图片及实时预签名 URL |
+| `use_retrieval` | bool | `true` | 启用检索时结合 KB 级 pgvector（含多模态图片语义 chunk）加权 |
 | `has_edit` | bool | 是否存在编辑版本 |
 | `edited_revision` | int | 编辑版本号（单调递增） |
 | `edited_at` | string \| null | 当前编辑版本的写入时间 |
