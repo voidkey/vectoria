@@ -1251,7 +1251,7 @@ async def pack_document_context(
             async with await PgVectorStore.create() as store:
                 hits = await store.vector_search(q_emb, kb_id, top_k=20)
             retrieved_chunks = [
-                {"content": h.content, "score": h.score}
+                {"content": h.content, "score": h.score, "parent_id": h.parent_id}
                 for h in hits
                 if h.doc_id == doc_id
             ]

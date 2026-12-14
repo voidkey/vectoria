@@ -75,7 +75,7 @@ _BLOCKQUOTE_RE = re.compile(r"^\s*>+\s?")
 _BULLET_RE = re.compile(r"^\s*(?:[-*+•·]\s+(?:\[[ xX]\]\s+)?)")
 
 # Document profile detectors.
-_TIMESTAMP_LINE_RE = re.compile(r"^\s*\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s+")
+_TIMESTAMP_LINE_RE = re.compile(r"^\s*\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s+(.*)$")
 _NUMERIC_FACT_RE = re.compile(
     r"(?:"
     r"\d+(?:\.\d+)?\s*(?:%|‰|倍|x|X|亿|万|千|元|美元|亿元|万元|ms|s|GB|MB|TB|K|M|B|T)\b"
@@ -395,6 +395,93 @@ def _chunk_headingless_text(text: str, target_chars: int = 1800) -> list[str]:
     return chunks
 
 
+def _parse_timestamp_seconds(ts: str) -> int:
+    parts = [int(p) for p in ts.split(":")]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return parts[0] * 60 + parts[1]
+
+
+def _format_ts_secs(secs: int) -> str:
+    secs = max(0, int(secs))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _split_timestamped_transcript(
+    text: str,
+    *,
+    window_secs: int = 90,
+    target_chars: int = 1200,
+) -> list[dict[str, Any]] | None:
+    """Group ASR timestamped utterances (``[mm:ss] text``) into time-bounded sections.
+
+    Returns ``None`` if the block is not a timestamped transcript.
+    """
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    if len(lines) < 3:
+        return None
+    parsed: list[tuple[int | None, str]] = []
+    ts_count = 0
+    for line in lines:
+        m = _TIMESTAMP_LINE_RE.match(line)
+        if m:
+            ts_count += 1
+            parsed.append((_parse_timestamp_seconds(m.group(1)), line))
+        else:
+            parsed.append((None, line))
+    if ts_count < 3 or (ts_count / len(lines)) < 0.4:
+        return None
+
+    groups: list[dict[str, Any]] = []
+    cur_lines: list[str] = []
+    cur_chars = 0
+    cur_start: int | None = None
+    cur_end: int | None = None
+
+    def _flush() -> None:
+        nonlocal cur_lines, cur_chars, cur_start, cur_end
+        if not cur_lines:
+            return
+        title = (
+            f"{_format_ts_secs(cur_start)} - {_format_ts_secs(cur_end)}"
+            if cur_start is not None and cur_end is not None and cur_end > cur_start
+            else (_format_ts_secs(cur_start) if cur_start is not None else f"Segment {len(groups) + 1}")
+        )
+        groups.append({
+            "level": 2,
+            "title": title,
+            "text": "\n\n".join(cur_lines),
+            "speaker_notes": "",
+            "slide_number": None,
+            "start_seconds": cur_start,
+            "end_seconds": cur_end,
+        })
+        cur_lines = []
+        cur_chars = 0
+        cur_start = None
+        cur_end = None
+
+    for ts_sec, line in parsed:
+        if cur_lines:
+            span_exceeded = (
+                ts_sec is not None
+                and cur_start is not None
+                and (ts_sec - cur_start) >= window_secs
+            )
+            if span_exceeded or (cur_chars + len(line) > target_chars):
+                _flush()
+        if ts_sec is not None:
+            if cur_start is None:
+                cur_start = ts_sec
+            cur_end = ts_sec
+        cur_lines.append(line)
+        cur_chars += len(line) + 2
+    _flush()
+    return groups if groups else None
+
+
 def extract_sections(
     markdown: str,
     images: list[dict[str, Any]] | None = None,
@@ -463,6 +550,27 @@ def extract_sections(
             continue
         merged.append(sec)
 
+    # Timestamped ASR transcripts: group utterances into time-bounded sections
+    # carrying start_seconds / end_seconds for downstream pacing & alignment.
+    expanded: list[dict[str, Any]] = []
+    for sec in merged:
+        ts_groups = _split_timestamped_transcript(sec["text"]) if sec["text"] else None
+        if ts_groups:
+            if sec["title"] and sec["level"] > 0:
+                expanded.append({
+                    "level": sec["level"],
+                    "title": sec["title"],
+                    "text": "",
+                    "speaker_notes": "",
+                    "slide_number": None,
+                    "start_seconds": ts_groups[0]["start_seconds"],
+                    "end_seconds": ts_groups[-1]["end_seconds"],
+                })
+            expanded.extend(ts_groups)
+        else:
+            expanded.append(sec)
+    merged = expanded
+
     # Headingless document: split long flat prose into manageable paragraph sections.
     if len(merged) == 1 and merged[0]["level"] == 0 and len(merged[0]["text"]) > 2000:
         parts = _chunk_headingless_text(merged[0]["text"])
@@ -473,6 +581,8 @@ def extract_sections(
                 "text": p,
                 "speaker_notes": "",
                 "slide_number": None,
+                "start_seconds": None,
+                "end_seconds": None,
             }
             for i, p in enumerate(parts)
         ]
@@ -512,6 +622,8 @@ def extract_sections(
             "text": text,
             "speaker_notes": notes,
             "slide_number": sec["slide_number"],
+            "start_seconds": sec.get("start_seconds"),
+            "end_seconds": sec.get("end_seconds"),
             "char_count": len(text) + len(notes),
             "table_count": _count_tables(text),
             "numeric_fact_count": len(_NUMERIC_FACT_RE.findall(combined)),
@@ -901,15 +1013,23 @@ def pack_context(
     scored: list[tuple[int, float]] = []
     if q:
         q_tokens = _tokenize_for_score(q)
-        chunk_texts = [
-            (c.get("content") or "").strip()
-            for c in (retrieved_chunks or [])
-            if (c.get("content") or "").strip()
-        ]
+        chunk_entries: list[tuple[str, int | None]] = []
+        for c in (retrieved_chunks or []):
+            ctext = (c.get("content") or "").strip()
+            pid = c.get("parent_id") or ""
+            img_hit: int | None = None
+            if isinstance(pid, str) and pid.startswith("image://"):
+                try:
+                    img_hit = int(pid.split("image://", 1)[1])
+                except ValueError:
+                    img_hit = None
+            if ctext or img_hit is not None:
+                chunk_entries.append((ctext, img_hit))
         for sec in sections:
             extra_parts: list[str] = []
             if sec.get("speaker_notes"):
                 extra_parts.append(sec["speaker_notes"])
+            sec_img_set = set(sec.get("image_indexes") or [])
             for img_idx in sec.get("image_indexes") or []:
                 im = usable_by_idx.get(img_idx)
                 if im:
@@ -923,8 +1043,11 @@ def pack_context(
                 else sec["text"]
             )
             score = _lexical_score(q_tokens, sec["title"], searchable_body)
-            # Boost sections that contain retrieved semantic chunks.
-            for rank, ch in enumerate(chunk_texts):
+            # Boost sections that contain retrieved text or multimodal image chunks.
+            for rank, (ch, img_hit) in enumerate(chunk_entries):
+                if img_hit is not None and img_hit in sec_img_set:
+                    score += 18.0 / (rank + 1)
+                    continue
                 probe = ch[:80]
                 if probe and probe in sec["text"]:
                     score += 15.0 / (rank + 1)
@@ -1027,4 +1150,218 @@ def pack_context(
         "selected_section_indexes": picked,
         "sections": selected_sections,
         "images": aligned_images,
+    }
+
+
+def pack_kb_context(
+    docs: list[dict[str, Any]],
+    *,
+    max_chars: int = 12000,
+    query: str | None = None,
+    max_docs: int = 10,
+    exclude_decorative: bool = True,
+    retrieved_chunks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Pack multiple documents from a KnowledgeBase into a single bounded context bundle.
+
+    Allocates ``max_chars`` across selected documents without letting a single
+    huge document crowd out shorter sources:
+      * ``full`` — all selected documents fit within ``max_chars``.
+      * ``query_docs`` — ``query`` matched one or more documents; ranks documents
+        by retrieval + lexical relevance and allocates budget proportionally.
+      * ``multi_doc_digest`` — no ``query`` (or 0-score fallback); allocates
+        balanced budgets (proportional to ``sqrt(doc_chars)``) so every included
+        document contributes its outline, opening, key facts, and conclusion.
+    """
+    valid_docs = [d for d in docs if (d.get("content") or "").strip()]
+    if not valid_docs:
+        return {
+            "strategy": "full",
+            "truncated": False,
+            "total_chars": 0,
+            "returned_chars": 0,
+            "doc_count": 0,
+            "included_doc_count": 0,
+            "documents": [],
+            "content": "",
+            "images": [],
+        }
+
+    # Pre-clean once per candidate doc and group any retrieved chunks by doc_id.
+    chunks_by_doc: dict[str, list[dict[str, Any]]] = {}
+    for rank, ch in enumerate(retrieved_chunks or []):
+        did = ch.get("doc_id")
+        if did:
+            chunks_by_doc.setdefault(did, []).append({**ch, "_kb_rank": rank})
+
+    prepared: list[dict[str, Any]] = []
+    for d in valid_docs:
+        src_type = d.get("source_type") or ""
+        cleaned = clean_markdown(d.get("content") or "", source_type=src_type)
+        if not cleaned:
+            continue
+        imgs = list(d.get("images") or [])
+        prof = compute_document_profile(
+            cleaned,
+            source=d.get("source") or "",
+            source_type=src_type,
+            page_count=d.get("page_count"),
+            images=imgs,
+            image_status=d.get("image_status") or "",
+        )
+        prepared.append({
+            **d,
+            "_cleaned": cleaned,
+            "_profile": prof,
+            "_chunks": chunks_by_doc.get(d["doc_id"], []),
+        })
+
+    if not prepared:
+        return {
+            "strategy": "full",
+            "truncated": False,
+            "total_chars": 0,
+            "returned_chars": 0,
+            "doc_count": 0,
+            "included_doc_count": 0,
+            "documents": [],
+            "content": "",
+            "images": [],
+        }
+
+    total_chars_all = sum(len(d["_cleaned"]) for d in prepared)
+    q = (query or "").strip()
+
+    # Score documents when query is supplied.
+    scored_docs: list[tuple[dict[str, Any], float]] = []
+    if q:
+        q_tokens = _tokenize_for_score(q)
+        for d in prepared:
+            img_text = "\n".join(
+                f"{im.get('description') or ''} {im.get('verbatim_text') or ''}".strip()
+                for im in (d.get("images") or [])
+                if im.get("description") or im.get("verbatim_text")
+            )
+            body = f"{d['_cleaned']}\n{img_text}" if img_text else d["_cleaned"]
+            score = _lexical_score(q_tokens, d.get("title") or "", body)
+            for ch in d["_chunks"]:
+                score += 20.0 / (ch["_kb_rank"] + 1)
+            scored_docs.append((d, score))
+
+    has_query_hit = bool(q and scored_docs and max(s for _, s in scored_docs) > 0.0)
+    if has_query_hit:
+        scored_docs.sort(key=lambda x: x[1], reverse=True)
+        selected = [(d, s) for d, s in scored_docs if s > 0.0][:max_docs]
+    else:
+        selected = [(d, 1.0) for d in prepared[:max_docs]]
+
+    def _doc_header(d: dict[str, Any]) -> str:
+        title = (d.get("title") or d.get("source") or d["doc_id"]).strip()
+        return f"=== Document: {title} (id={d['doc_id']}) ==="
+
+    headers = [_doc_header(d) for d, _ in selected]
+    overhead = sum(len(h) + 2 for h in headers) + max(0, 2 * (len(selected) - 1))
+    selected_raw_total = sum(len(d["_cleaned"]) for d, _ in selected)
+
+    # Check if every selected document fits in full.
+    if selected_raw_total + overhead <= max_chars:
+        strategy = "full"
+        truncated = len(selected) < len(prepared)
+        blocks: list[str] = []
+        doc_summaries: list[dict[str, Any]] = []
+        all_images: list[dict[str, Any]] = []
+        for (d, _), hdr in zip(selected, headers):
+            packed = pack_context(
+                d["_cleaned"],
+                max_chars=max(500, len(d["_cleaned"]) + 16),
+                query=None,
+                source_type=d.get("source_type") or "",
+                images=d.get("images"),
+                exclude_decorative=exclude_decorative,
+            )
+            blocks.append(f"{hdr}\n\n{packed['content']}")
+            doc_summaries.append({
+                "doc_id": d["doc_id"],
+                "title": d.get("title") or "",
+                "source": d.get("source") or "",
+                "strategy": packed["strategy"],
+                "total_chars": packed["total_chars"],
+                "returned_chars": packed["returned_chars"],
+                "selected_section_indexes": packed["selected_section_indexes"],
+                "doc_profile": d["_profile"],
+            })
+            for im in packed["images"]:
+                all_images.append({"doc_id": d["doc_id"], **im})
+        content = "\n\n".join(blocks).strip()
+        return {
+            "strategy": strategy,
+            "truncated": truncated,
+            "total_chars": total_chars_all,
+            "returned_chars": len(content),
+            "doc_count": len(prepared),
+            "included_doc_count": len(selected),
+            "documents": doc_summaries,
+            "content": content,
+            "images": all_images,
+        }
+
+    # Bounded allocation across selected documents.
+    min_doc_slice = 320
+    max_fitting_docs = max(1, max_chars // (min_doc_slice + 60))
+    if len(selected) > max_fitting_docs:
+        selected = selected[:max_fitting_docs]
+        headers = headers[:max_fitting_docs]
+        overhead = sum(len(h) + 2 for h in headers) + max(0, 2 * (len(selected) - 1))
+
+    strategy = "query_docs" if has_query_hit else "multi_doc_digest"
+    usable_budget = max(200, max_chars - overhead)
+
+    if has_query_hit:
+        weights = [max(s, 0.5) for _, s in selected]
+    else:
+        weights = [math.sqrt(max(1, len(d["_cleaned"]))) for d, _ in selected]
+    total_w = sum(weights) or 1.0
+
+    blocks = []
+    doc_summaries = []
+    all_images = []
+    for (d, _), hdr, w in zip(selected, headers, weights):
+        doc_budget = max(160, int(usable_budget * (w / total_w)))
+        packed = pack_context(
+            d["_cleaned"],
+            max_chars=doc_budget,
+            query=q if has_query_hit else None,
+            source_type=d.get("source_type") or "",
+            images=d.get("images"),
+            exclude_decorative=exclude_decorative,
+            retrieved_chunks=d["_chunks"] if has_query_hit else None,
+        )
+        blocks.append(f"{hdr}\n\n{packed['content']}")
+        doc_summaries.append({
+            "doc_id": d["doc_id"],
+            "title": d.get("title") or "",
+            "source": d.get("source") or "",
+            "strategy": packed["strategy"],
+            "total_chars": packed["total_chars"],
+            "returned_chars": packed["returned_chars"],
+            "selected_section_indexes": packed["selected_section_indexes"],
+            "doc_profile": d["_profile"],
+        })
+        for im in packed["images"]:
+            all_images.append({"doc_id": d["doc_id"], **im})
+
+    content = "\n\n".join(blocks).strip()
+    if len(content) > max_chars:
+        content = content[: max(0, max_chars - 1)].rstrip() + "…"
+
+    return {
+        "strategy": strategy,
+        "truncated": True,
+        "total_chars": total_chars_all,
+        "returned_chars": len(content),
+        "doc_count": len(prepared),
+        "included_doc_count": len(selected),
+        "documents": doc_summaries,
+        "content": content,
+        "images": all_images,
     }

@@ -219,6 +219,8 @@ class DocumentSectionItem(BaseModel):
     text: str = ""
     speaker_notes: str = ""
     slide_number: int | None = None
+    start_seconds: int | None = None
+    end_seconds: int | None = None
     char_count: int = 0
     table_count: int = 0
     numeric_fact_count: int = 0
@@ -275,6 +277,44 @@ class DocumentEnrichResponse(BaseModel):
     status: str
     index_status: str
     image_status: str
+
+
+class KBContextRequest(BaseModel):
+    max_chars: int = Field(default=12000, ge=500, le=200_000)
+    query: str | None = Field(default=None, max_length=2000)
+    doc_ids: list[str] | None = Field(default=None, max_length=50)
+    max_docs: int = Field(default=10, ge=1, le=50)
+    exclude_decorative: bool = True
+    include_images: bool = True
+    use_retrieval: bool = True
+
+
+class KBContextDocumentItem(BaseModel):
+    doc_id: str
+    title: str = ""
+    source: str = ""
+    strategy: Literal["full", "query_sections", "structured_digest"]
+    total_chars: int
+    returned_chars: int
+    selected_section_indexes: list[int] = []
+    doc_profile: DocumentProfileResponse
+
+
+class KBContextImageItem(DocumentImageResponse):
+    doc_id: str
+
+
+class KBContextResponse(BaseModel):
+    kb_id: str
+    strategy: Literal["full", "query_docs", "multi_doc_digest"]
+    truncated: bool
+    total_chars: int
+    returned_chars: int
+    doc_count: int
+    included_doc_count: int
+    documents: list[KBContextDocumentItem] = []
+    content: str
+    images: list[KBContextImageItem] = []
 
 
 class EditedContentRequest(BaseModel):
