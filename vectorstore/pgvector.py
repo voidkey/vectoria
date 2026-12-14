@@ -171,6 +171,14 @@ class PgVectorStore(VectorStore):
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM chunks WHERE doc_id = $1", doc_id)
 
+    async def delete_image_chunks(self, doc_id: str) -> None:
+        """Delete multimodal image-semantic chunks for ``doc_id`` without touching text chunks."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM chunks WHERE doc_id = $1 AND parent_id LIKE 'image://%'",
+                doc_id,
+            )
+
     async def delete_by_kb(self, kb_id: str) -> None:
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM chunks WHERE kb_id = $1", kb_id)

@@ -18,9 +18,9 @@ def test_classifier_url_network_is_link_timeout():
         == ErrorCode.LINK_FETCH_TIMEOUT
 
 
-def test_classifier_file_timeout_is_parse_error():
+def test_classifier_file_timeout_is_parse_timeout():
     assert _parse_error_code(asyncio.TimeoutError(), is_url=False) \
-        == ErrorCode.PARSE_ERROR
+        == ErrorCode.PARSE_TIMEOUT
 
 
 def test_classifier_generic_is_parse_error():

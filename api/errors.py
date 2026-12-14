@@ -10,7 +10,7 @@ class Action(str, Enum):
     CHECK_LINK = "check_link"                # 检查链接是否有效
     USE_OTHER_NETWORK = "use_other_network"  # 换网络 / 区域不可达
     RETRY_LATER = "retry_later"              # 稍后重试
-    REMOVE_PASSWORD = "remove_password"      # 去密码后重传（预留）
+    REMOVE_PASSWORD = "remove_password"      # 去密码后重传
     REDUCE_SIZE = "reduce_size"              # 精简 / 拆分
     REPLACE_FILE = "replace_file"            # 换文件
     CONTACT_SUPPORT = "contact_support"      # 兜底
@@ -43,9 +43,9 @@ class ErrorCode:
     UPLOAD_NOT_FOUND = 1211
     UPLOAD_NOT_SUPPORTED = 1212
     CAPTURE_NOT_FOUND = 1213
-    FILE_ENCRYPTED = 1214           # reserved: detection deferred
-    FILE_CORRUPTED = 1215           # reserved: detection deferred
-    SCANNED_NEEDS_OCR = 1216        # reserved: detection deferred
+    FILE_ENCRYPTED = 1214           # 加密/带密码 PDF
+    FILE_CORRUPTED = 1215           # 损坏/无法解码的文件
+    SCANNED_NEEDS_OCR = 1216        # 无文字层的纯图扫描件（需 OCR 引擎）
     EDIT_NOT_FOUND = 1217           # 文档没有编辑版本
     EDIT_NOT_SUPPORTED = 1218       # 该文档类型不支持编辑（site_capture）
     EDIT_REVISION_CONFLICT = 1219   # base_revision 与当前不符（并发写）
@@ -111,7 +111,7 @@ ERROR_META: dict[int, ErrorMeta] = {
     ErrorCode.CAPTURE_NOT_FOUND:     _R(False, Action.NONE),
     ErrorCode.FILE_ENCRYPTED:        _R(False, Action.REMOVE_PASSWORD),
     ErrorCode.FILE_CORRUPTED:        _R(False, Action.REPLACE_FILE),
-    ErrorCode.SCANNED_NEEDS_OCR:     _R(False, Action.NONE),  # TODO: pick a real action when OCR detection lands
+    ErrorCode.SCANNED_NEEDS_OCR:     _R(False, Action.REPLACE_FILE),
     # Edited content. NOT_FOUND/NOT_SUPPORTED are terminal facts about the
     # document, so no action the caller can take. REVISION_CONFLICT *is*
     # retryable: re-read the current revision and re-apply the edit on top.

@@ -77,7 +77,9 @@ def _parse_error_code(exc: BaseException | None, *, is_url: bool) -> int:
     """
     if isinstance(exc, PermanentParseError):
         return getattr(exc, "error_code", ErrorCode.PARSE_UNRESOLVABLE)
-    if is_url and isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+        return ErrorCode.LINK_FETCH_TIMEOUT if is_url else ErrorCode.PARSE_TIMEOUT
+    if is_url and isinstance(exc, httpx.NetworkError):
         return ErrorCode.LINK_FETCH_TIMEOUT
     return ErrorCode.PARSE_ERROR
 
@@ -208,6 +210,7 @@ async def handle_parse_document(payload: dict) -> None:
     last_exc: BaseException | None = None
     last_trace = ""               # captured inside except → safe to use later
     last_was_empty = False        # distinguishes "all engines returned empty" terminal
+    tried_engines: set[str] = set()
     engine_name: str | None = selected_engine
     fallback_queue: list[str] | None = None
     while engine_name is not None:
@@ -216,6 +219,7 @@ async def handle_parse_document(payload: dict) -> None:
         except ValueError:
             parser = None         # not registered — fall through to next
         if parser is not None:
+            tried_engines.add(engine_name)
             try:
                 async with observe_parse(engine_name):
                     if language:
@@ -313,6 +317,29 @@ async def handle_parse_document(payload: dict) -> None:
         #     raise so the queue retries with backoff; transient
         #     issues might clear.
         if last_was_empty:
+            doc_pages = getattr(doc, "page_count", None)
+            is_scanned_pdf = (
+                bool(storage_key)
+                and (filename or source or "").lower().endswith(".pdf")
+                and bool(tried_engines)
+                and tried_engines.issubset({"pdfium", "markitdown"})
+                and isinstance(doc_pages, int) and doc_pages > 0
+            )
+            if is_scanned_pdf:
+                logger.warning(
+                    "parse_document: scanned PDF without text layer doc=%s (tried=%s)",
+                    doc_id, sorted(tried_engines),
+                )
+                PARSE_EMPTY_TOTAL.labels(engine=selected_engine).inc()
+                DOCUMENT_OUTCOMES.labels(outcome="scanned_needs_ocr").inc()
+                await update_doc(
+                    doc_id, status="failed",
+                    index_status="skipped",
+                    error_msg="PDF has pages but no extractable text layer (scanned document requires OCR)",
+                    error_type="scanned_needs_ocr",
+                    error_code=ErrorCode.SCANNED_NEEDS_OCR,
+                )
+                return
             logger.warning(
                 "parse_document: every engine returned empty content "
                 "for doc=%s — terminal empty_content", doc_id,
@@ -419,6 +446,32 @@ async def handle_parse_document(payload: dict) -> None:
             await update_doc(doc_id, **image_only_fields)
             from worker.queue import enqueue
             await enqueue("download_and_store_images", download_payload)
+            return
+
+        doc_pages = getattr(doc, "page_count", None)
+        parsed_pages = getattr(parse_result, "page_count", None)
+        known_pages = doc_pages if isinstance(doc_pages, int) else (parsed_pages if isinstance(parsed_pages, int) else 0)
+        is_scanned_pdf = (
+            bool(storage_key)
+            and (filename or source or "").lower().endswith(".pdf")
+            and used_engine in ("pdfium", "markitdown")
+            and known_pages > 0
+        )
+        if is_scanned_pdf:
+            logger.warning(
+                "parse_document: scanned PDF without text layer doc=%s (engine=%s)",
+                doc_id, used_engine,
+            )
+            PARSE_EMPTY_TOTAL.labels(engine=used_engine).inc()
+            DOCUMENT_OUTCOMES.labels(outcome="scanned_needs_ocr").inc()
+            await update_doc(
+                doc_id, status="failed",
+                index_status="skipped",
+                parse_engine=used_engine,
+                error_msg="PDF has pages but no extractable text layer (scanned document requires OCR)",
+                error_type="scanned_needs_ocr",
+                error_code=ErrorCode.SCANNED_NEEDS_OCR,
+            )
             return
 
         logger.warning(
@@ -600,6 +653,91 @@ async def handle_index_document(payload: dict) -> None:
         status="completed", index_status="completed",
         error_msg="", error_type=None, error_trace=None, error_code=None,
     )
+    # If vision descriptions already completed before indexing finished,
+    # upsert multimodal image-semantic chunks alongside text chunks.
+    await _index_document_images(doc_id, kb_id)
+
+
+async def _index_document_images(doc_id: str, kb_id: str) -> int:
+    """Best-effort multimodal indexing of non-decorative image descriptions.
+
+    Stores each usable image's semantic description + verbatim text as a chunk
+    in ``chunks`` with deterministic id ``{doc_id}:img:{image_index}`` and
+    ``parent_id = "image://{image_index}"`` so hybrid search and ``/context``
+    can retrieve data that only appears inside charts/diagrams/tables.
+
+    No-op when global indexing is disabled or the parent document has not been
+    indexed (e.g. ``profile=fast`` / ``metadata_only``).
+    """
+    cfg = get_settings()
+    if not cfg.enable_indexing:
+        return 0
+
+    from api.image_utils import is_decorative_image
+
+    try:
+        async with get_session() as session:
+            doc_row = (await session.execute(
+                select(Document.index_status).where(Document.id == doc_id)
+            )).first()
+            if not doc_row or doc_row[0] != "completed":
+                return 0
+            imgs = list((await session.execute(
+                select(DocumentImage)
+                .where(
+                    DocumentImage.doc_id == doc_id,
+                    DocumentImage.vision_status == "completed",
+                )
+                .order_by(DocumentImage.image_index)
+            )).scalars().all())
+
+        chunk_specs: list[tuple[int, str]] = []
+        for img in imgs:
+            cat = getattr(img, "category", "") or ""
+            if is_decorative_image(category=cat, width=img.width, height=img.height):
+                continue
+            desc = (img.description or "").strip()
+            verb = (getattr(img, "verbatim_text", "") or "").strip()
+            if not desc and not verb:
+                continue
+            header = f"[Image {img.image_index}" + (f" | {cat}" if cat else "") + "]"
+            if img.section_title:
+                header += f" {img.section_title}"
+            parts = [header]
+            if desc:
+                parts.append(desc)
+            if verb:
+                parts.append(f"Text in image: {verb}")
+            chunk_specs.append((img.image_index, "\n".join(parts)))
+
+        async with await PgVectorStore.create() as store:
+            if hasattr(store, "delete_image_chunks"):
+                await store.delete_image_chunks(doc_id)
+            if not chunk_specs:
+                return 0
+            embedder = get_embedder()
+            texts = [t for _, t in chunk_specs]
+            embeddings = await embedder.embed_batch(texts)
+            chunk_data = [
+                ChunkData(
+                    id=f"{doc_id}:img:{idx}",
+                    doc_id=doc_id,
+                    kb_id=kb_id,
+                    content=text,
+                    embedding=embeddings[i],
+                    chunk_index=100_000 + idx,
+                    parent_id=f"image://{idx}",
+                )
+                for i, (idx, text) in enumerate(chunk_specs)
+            ]
+            await store.upsert(chunk_data)
+            return len(chunk_data)
+    except Exception:
+        logger.warning(
+            "_index_document_images: best-effort image indexing failed for doc=%s",
+            doc_id, exc_info=True,
+        )
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +856,7 @@ async def handle_analyze_images(payload: dict) -> None:
         uncached = pending
 
     if not uncached:
+        await _index_document_images(doc_id, kb_id)
         return
 
     # Intra-document phash deduplication: if the same image appears multiple
@@ -779,6 +918,7 @@ async def handle_analyze_images(payload: dict) -> None:
                 await sess.commit()
 
     await asyncio.gather(*(_describe_group(grp) for grp in groups))
+    await _index_document_images(doc_id, kb_id)
 
 
 # ---------------------------------------------------------------------------
