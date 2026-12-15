@@ -299,9 +299,19 @@ async def test_parse_timeout_and_scanned_pdf_error_codes():
     mock_parser.parse = AsyncMock(return_value=ParseResult(content="", title="scanned", page_count=5))
     updates: list[dict] = []
 
+    # Build a structurally valid 1-page PDF with NO text stream (real scanned PDF shape).
+    import pypdfium2 as pdfium
+    import io as _io
+    _pdf = pdfium.PdfDocument.new()
+    _pdf.new_page(612, 792)
+    _pdf_buf = _io.BytesIO()
+    _pdf.save(_pdf_buf)
+    _pdf.close()
+    valid_blank_pdf = _pdf_buf.getvalue()
+
     with (
         patch("worker.handlers.get_session") as mock_sess,
-        patch("worker.handlers.get_storage", return_value=AsyncMock(get=AsyncMock(return_value=b"%PDF-1.4"))),
+        patch("worker.handlers.get_storage", return_value=AsyncMock(get=AsyncMock(return_value=valid_blank_pdf))),
         patch("worker.handlers.registry") as mock_reg,
         patch("worker.handlers.update_doc", new=AsyncMock(side_effect=lambda _d, **kw: updates.append(kw))),
     ):

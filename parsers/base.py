@@ -73,6 +73,11 @@ class PageNotFoundError(PermanentParseError):
     error_code: ClassVar[int] = ErrorCode.LINK_PAGE_GONE
 
 
+class LinkForbiddenError(PermanentParseError):
+    """HTTP 403 Forbidden that survived browser fallback and isn't anti-bot/login."""
+    error_code: ClassVar[int] = ErrorCode.LINK_FORBIDDEN
+
+
 @dataclass
 class ParseResult:
     content: str          # Markdown text

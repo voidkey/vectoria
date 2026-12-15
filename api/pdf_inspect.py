@@ -73,3 +73,29 @@ def is_pdf_encrypted(raw: bytes) -> bool:
         return False
     pdf.close()
     return False
+
+
+def is_pdf_corrupted(raw: bytes) -> bool:
+    """Return True when ``raw`` is a structurally corrupt/unreadable PDF.
+
+    Returns False for valid PDFs, password-protected PDFs (handled separately
+    as ``FILE_ENCRYPTED``), or when pypdfium2 is unavailable.
+    """
+    if not raw:
+        return True
+    try:
+        import pypdfium2 as pdfium
+        import pypdfium2.raw as pdfium_raw
+    except ImportError:
+        return False
+    try:
+        pdf = pdfium.PdfDocument(io.BytesIO(raw))
+    except pdfium.PdfiumError as exc:
+        err_code = getattr(exc, "err_code", None)
+        if err_code == pdfium_raw.FPDF_ERR_PASSWORD or "password" in str(exc).lower():
+            return False
+        return True
+    except Exception:
+        return True
+    pdf.close()
+    return False

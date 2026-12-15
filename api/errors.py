@@ -64,7 +64,7 @@ class ErrorCode:
     LINK_ANTIBOT_BLOCKED = 1503     # 风控/人机验证
     LINK_REGION_BLOCKED = 1504      # 区域不可达/需翻墙
     LINK_PAGE_GONE = 1505           # 页面已删除 404/410
-    LINK_FORBIDDEN = 1506           # 站点拒绝 403 (reserved: no raise site yet)
+    LINK_FORBIDDEN = 1506           # 站点拒绝 403
     LINK_FETCH_TIMEOUT = 1507       # 连接超时/网络错误
 
     # Generic (9001-9099)

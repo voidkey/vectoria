@@ -85,11 +85,86 @@ async def query_kb(kb_id: str, body: QueryRequest):
     # it's skipped (retrieve_only) we populate the same shape here so
     # the response contract doesn't change — callers always get
     # ``sources`` regardless of whether the LLM ran.
-    sources = ctx.sources
+    sources = list(ctx.sources)
     if body.retrieve_only and not sources and ctx.final_results:
         sources = [
             {"chunk_id": r.chunk_id, "content": r.content,
              "score": r.score, "doc_id": r.doc_id}
             for r in ctx.final_results
         ]
+
+    # Enrich multimodal image chunks (parent_id == "image://{idx}") with stable
+    # image references in a single batched DB lookup so RAG callers can render
+    # cited charts/diagrams directly alongside text citations.
+    if sources and ctx.final_results:
+        sources = await _enrich_multimodal_sources(kb_id, sources, ctx.final_results)
+
     return QueryResponse(answer=ctx.answer, sources=sources)
+
+
+async def _enrich_multimodal_sources(
+    kb_id: str, sources: list[dict], final_results: list,
+) -> list[dict]:
+    """Attach stable image metadata to retrieved multimodal image chunks."""
+    from sqlalchemy import select, tuple_
+    from db.base import get_session
+    from db.models import DocumentImage
+
+    parent_by_chunk = {
+        r.chunk_id: getattr(r, "parent_id", None)
+        for r in final_results
+    }
+    img_keys: list[tuple[str, int]] = []
+    parsed_idx_by_chunk: dict[str, int] = {}
+    for src in sources:
+        cid = src.get("chunk_id")
+        pid = parent_by_chunk.get(cid) if cid else None
+        if isinstance(pid, str) and pid.startswith("image://"):
+            try:
+                idx = int(pid.split("image://", 1)[1])
+            except ValueError:
+                continue
+            did = src.get("doc_id")
+            if did:
+                img_keys.append((did, idx))
+                parsed_idx_by_chunk[cid] = idx
+
+    if not img_keys:
+        return sources
+
+    img_by_key: dict[tuple[str, int], DocumentImage] = {}
+    try:
+        async with get_session() as session:
+            rows = (await session.execute(
+                select(DocumentImage).where(
+                    DocumentImage.kb_id == kb_id,
+                    tuple_(DocumentImage.doc_id, DocumentImage.image_index).in_(img_keys),
+                )
+            )).scalars().all()
+        for row in rows:
+            img_by_key[(row.doc_id, row.image_index)] = row
+    except Exception:
+        # Best-effort metadata enrichment: never fail a completed /query call.
+        return sources
+
+    enriched: list[dict] = []
+    for src in sources:
+        item = dict(src)
+        cid = item.get("chunk_id")
+        idx = parsed_idx_by_chunk.get(cid) if cid else None
+        if idx is not None:
+            item["chunk_type"] = "image"
+            item["image_index"] = idx
+            row = img_by_key.get((item.get("doc_id") or "", idx))
+            if row is not None:
+                item["image_id"] = row.id
+                item["category"] = getattr(row, "category", "") or ""
+                item["width"] = row.width
+                item["height"] = row.height
+                item["stable_url"] = (
+                    f"/v1/knowledgebases/{kb_id}/documents/{row.doc_id}/images/{row.id}"
+                )
+        else:
+            item["chunk_type"] = "text"
+        enriched.append(item)
+    return enriched

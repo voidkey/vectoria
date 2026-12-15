@@ -84,6 +84,31 @@ def _parse_error_code(exc: BaseException | None, *, is_url: bool) -> int:
     return ErrorCode.PARSE_ERROR
 
 
+def _is_corrupt_source_file(raw: bytes | str, filename: str) -> bool:
+    """Detect structurally corrupt PDF or OOXML ZIP files after parsing fails/empties."""
+    if not isinstance(raw, bytes) or not raw:
+        return False
+    lower = (filename or "").lower()
+    if lower.endswith(".pdf"):
+        from api.pdf_inspect import is_pdf_corrupted
+        return is_pdf_corrupted(raw)
+    if lower.endswith((".pptx", ".xlsx", ".docx")):
+        # Only inspect OOXML zip integrity if bytes claim to be a zip container
+        # (legacy OLE2 .doc renamed to .docx is handled by LibreOffice).
+        if raw.startswith(b"PK"):
+            import io
+            import zipfile
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    if not zf.namelist():
+                        return True
+            except zipfile.BadZipFile:
+                return True
+        elif lower.endswith((".pptx", ".xlsx")):
+            return True
+    return False
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -317,6 +342,21 @@ async def handle_parse_document(payload: dict) -> None:
         #     raise so the queue retries with backoff; transient
         #     issues might clear.
         if last_was_empty:
+            if storage_key and _is_corrupt_source_file(raw, filename or source):
+                logger.warning(
+                    "parse_document: corrupt file detected after empty chain doc=%s (%s)",
+                    doc_id, filename or source,
+                )
+                PARSE_EMPTY_TOTAL.labels(engine=selected_engine).inc()
+                DOCUMENT_OUTCOMES.labels(outcome="file_corrupted").inc()
+                await update_doc(
+                    doc_id, status="failed",
+                    index_status="skipped",
+                    error_msg="Uploaded file is corrupted or unreadable",
+                    error_type="file_corrupted",
+                    error_code=ErrorCode.FILE_CORRUPTED,
+                )
+                return
             doc_pages = getattr(doc, "page_count", None)
             is_scanned_pdf = (
                 bool(storage_key)
@@ -351,6 +391,24 @@ async def handle_parse_document(payload: dict) -> None:
                 error_msg="Parsing returned empty or below-threshold content",
                 error_type="empty_content",
                 error_code=ErrorCode.EMPTY_CONTENT,
+            )
+            return
+        if (
+            storage_key
+            and not isinstance(last_exc, _DEP_LEVEL_ERRORS)
+            and _is_corrupt_source_file(raw, filename or source)
+        ):
+            logger.warning(
+                "parse_document: corrupt file caused terminal parse failure doc=%s (%s): %r",
+                doc_id, filename or source, last_exc,
+            )
+            DOCUMENT_OUTCOMES.labels(outcome="file_corrupted").inc()
+            await update_doc(
+                doc_id, status="failed",
+                index_status="skipped",
+                error_msg="Uploaded file is corrupted or unreadable",
+                error_type="file_corrupted",
+                error_code=ErrorCode.FILE_CORRUPTED,
             )
             return
         logger.error(
@@ -852,6 +910,8 @@ async def handle_analyze_images(payload: dict) -> None:
                         rec.vision_language = target_lang
                         rec.vision_status = "completed"
                 await sess.commit()
+            from infra.events import publish_doc_event
+            await publish_doc_event(doc_id, event="vision_progress")
     else:
         uncached = pending
 
@@ -916,6 +976,8 @@ async def handle_analyze_images(payload: dict) -> None:
                     record.vision_language = target_lang if status == "completed" else None
                     record.vision_status = status
                 await sess.commit()
+            from infra.events import publish_doc_event
+            await publish_doc_event(doc_id, event="vision_progress")
 
     await asyncio.gather(*(_describe_group(grp) for grp in groups))
     await _index_document_images(doc_id, kb_id)

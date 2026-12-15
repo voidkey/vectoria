@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
-from parsers.base import ParseResult, PermanentParseError
+from parsers.base import LinkForbiddenError, ParseResult, PermanentParseError
 from parsers.url._fetch import acquire_page_token, fetch_impersonated
 from parsers.url._handlers import (
     DEFAULT_BROWSER_UA,
@@ -302,6 +302,7 @@ class GenericHandler:
         # Pace before allocating a browser context so we don't hold a scarce
         # page slot idle while waiting on the per-host token.
         await acquire_page_token((urlparse(url).hostname or "").lower())
+        browser_status: int | None = None
         try:
             async with parse_session(
                 user_agent=ua,
@@ -331,6 +332,7 @@ class GenericHandler:
                 # A 404/410 that survived to the browser tier (e.g. browser-only
                 # domain, or a soft path that only 404s after JS) is still gone.
                 if response is not None:
+                    browser_status = response.status
                     raise_if_gone(response.status, url)
 
                 # Poll until Cloudflare/JS challenge clears. ``page.title()``
@@ -411,5 +413,7 @@ class GenericHandler:
             return ParseResult(content="", title="")
 
         raise_if_blocked(html, title, url)
+        if not text.strip() and browser_status == 403:
+            raise LinkForbiddenError(f"HTTP 403 Forbidden at {url}")
 
         return ParseResult(content=text, title=title, image_urls=img_urls)
