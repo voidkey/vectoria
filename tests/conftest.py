@@ -54,17 +54,19 @@ def _reset_circuit_breakers():
 
 
 @pytest.fixture(autouse=True)
-def _isolated_ratelimit_backend():
+def _isolated_ratelimit_backend(monkeypatch):
     """Swap the rate-limit singleton to in-memory and reset between tests.
 
     Without this the inbound route limiter (api.rate_limit) would try the
     real Redis on first use — CI doesn't run Redis, so every test would
     pay one connection timeout and then fall back to a process-wide
     in-memory bucket that bleeds across tests. Using MemoryStorage
-    directly is the cheaper, deterministic equivalent.
+    directly is the cheaper, deterministic equivalent. Also disable the
+    Redis SSE event bus in unit tests unless a test overrides redis_url.
     """
     from limits.aio.storage import MemoryStorage
     from infra import ratelimit
+    monkeypatch.setattr(get_settings(), "redis_url", "")
     ratelimit._reset_for_tests()
     ratelimit._set_storage_for_tests(MemoryStorage())
     yield

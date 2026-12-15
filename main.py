@@ -18,6 +18,7 @@ from api.routes.captures import router as captures_router
 from api.routes.debug import router as debug_router
 from api.routes.documents import router as docs_router
 from api.routes.edited import router as edited_router
+from api.routes.events import router as events_router
 from api.routes.health import router as health_router
 from api.routes.images import router as images_router
 from api.routes.knowledgebase import router as kb_router
@@ -67,8 +68,10 @@ async def lifespan(app: FastAPI):
     """Manage shared resources: startup → yield → shutdown."""
     _log_parser_config()
     yield
-    # Shutdown: close vectorstore connection pool
+    # Shutdown: close vectorstore connection pool and event publisher
+    from infra.events import close_events
     from vectorstore.pgvector import close_pool
+    await close_events()
     await close_pool()
 
 
@@ -120,6 +123,7 @@ _service_only = [Depends(require_api_key)]
 app.include_router(analyze_router, prefix="/v1", dependencies=_service_only)
 app.include_router(kb_router, prefix="/v1", dependencies=_kb_auth)
 app.include_router(docs_router, prefix="/v1", dependencies=_kb_auth)
+app.include_router(events_router, prefix="/v1", dependencies=_kb_auth)
 app.include_router(query_router, prefix="/v1", dependencies=_kb_auth)
 app.include_router(images_router, prefix="/v1", dependencies=_kb_auth)
 app.include_router(edited_router, prefix="/v1", dependencies=_kb_auth)
