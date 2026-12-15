@@ -65,8 +65,9 @@ def _isolated_ratelimit_backend(monkeypatch):
     Redis SSE event bus in unit tests unless a test overrides redis_url.
     """
     from limits.aio.storage import MemoryStorage
+    from pydantic import SecretStr
     from infra import ratelimit
-    monkeypatch.setattr(get_settings(), "redis_url", "")
+    monkeypatch.setattr(get_settings(), "redis_url", SecretStr(""))
     ratelimit._reset_for_tests()
     ratelimit._set_storage_for_tests(MemoryStorage())
     yield

@@ -223,3 +223,12 @@ def test_link_forbidden_error_carries_1506():
     err = LinkForbiddenError("HTTP 403 Forbidden at https://example.com/private")
     assert err.error_code == ErrorCode.LINK_FORBIDDEN
     assert _parse_error_code(err, is_url=True) == ErrorCode.LINK_FORBIDDEN
+
+
+def test_events_redis_url_unwraps_secret_str(monkeypatch):
+    from pydantic import SecretStr
+    from config import get_settings
+    from infra.events import _redis_url
+
+    monkeypatch.setattr(get_settings(), "redis_url", SecretStr(" redis://redis:6379/0 "))
+    assert _redis_url() == "redis://redis:6379/0"

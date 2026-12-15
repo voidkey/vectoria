@@ -35,7 +35,10 @@ def doc_event_channel(doc_id: str) -> str:
 
 
 def _redis_url() -> str:
-    return (get_settings().redis_url or "").strip()
+    raw = get_settings().redis_url
+    if hasattr(raw, "get_secret_value"):
+        raw = raw.get_secret_value()
+    return (raw or "").strip()
 
 
 async def _get_pub_client():
