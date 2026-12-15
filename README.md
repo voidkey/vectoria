@@ -99,6 +99,7 @@ POST   /v1/knowledgebases/{kb_id}/documents/url                     # ingest a w
 POST   /v1/knowledgebases/{kb_id}/documents/text                    # ingest raw text
 GET    /v1/knowledgebases/{kb_id}/documents                         # list
 GET    /v1/knowledgebases/{kb_id}/documents/{doc_id}                # poll status (?include_content=false) or fetch detail
+GET    /v1/knowledgebases/{kb_id}/documents/{doc_id}/events         # real-time SSE status & vision_progress stream
 GET    /v1/knowledgebases/{kb_id}/documents/{doc_id}/structure      # structured sections, speaker notes, timestamps, doc_profile
 POST   /v1/knowledgebases/{kb_id}/documents/{doc_id}/context        # budget-aware single-doc context packing
 POST   /v1/knowledgebases/{kb_id}/documents/{doc_id}/enrich         # idempotently trigger/upgrade parse, vision, or indexing

@@ -137,6 +137,7 @@
 | POST | `/knowledgebases/{kb_id}/documents/uploads/{upload_id}/complete` | 直传：校验暂存文件并入库 | 201 |
 | GET | `/knowledgebases/{kb_id}/documents` | 列出知识库下所有文档 | 200 |
 | GET | `/knowledgebases/{kb_id}/documents/{doc_id}` | 查询单个文档状态/详情（支持 `include_content=false` 轻量轮询、`include_source_url=true`、`clean=true`、`plain_text=true`） | 200 |
+| GET | `/knowledgebases/{kb_id}/documents/{doc_id}/events` | SSE 实时进度流（推送 `status` / `vision_progress` 变化直至 `done`，支持 `?wait_vision=true&max_seconds=300`，基于 Redis Pub/Sub 并自动降级） | 200 |
 | GET | `/knowledgebases/{kb_id}/documents/{doc_id}/structure` | 获取结构化章节视图（含 Slide/Notes、ASR 时间分段 `start_seconds`/`end_seconds`、行内 `[image://i]` 锚点、素材画像 `doc_profile`、可选 `exclude_decorative=true`） | 200 |
 | POST | `/knowledgebases/{kb_id}/documents/{doc_id}/context` | 预算感知上下文打包（按 `max_chars` + 可选 `query` 智能取完整章节或保真浓缩，替代硬截断） | 200 |
 | POST | `/knowledgebases/{kb_id}/documents/{doc_id}/enrich` | 按需补跑/升级异步阶段（`parse` / `vision: standard\|detailed` / `language` / `index`） | 202 |
