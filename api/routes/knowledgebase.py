@@ -126,6 +126,8 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
     with lexical + visual-metadata scoring so downstream LLM/agent workflows
     receive a bounded, multi-source context bundle with aligned images.
     """
+    import asyncio
+    from api.routes.edited import resolve_document_text
     from api.routes.images import build_image_responses
     from parsers.postprocess import pack_kb_context
 
@@ -165,7 +167,12 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
             embedder = get_embedder()
             q_emb = await embedder.embed(body.query.strip())
             async with await PgVectorStore.create() as store:
-                hits = await store.vector_search(q_emb, kb_id, top_k=30)
+                if body.doc_ids:
+                    hits = await store.vector_search(
+                        q_emb, kb_id, top_k=30, doc_ids=list(body.doc_ids),
+                    )
+                else:
+                    hits = await store.vector_search(q_emb, kb_id, top_k=30)
             raw_hits = [
                 {
                     "doc_id": h.doc_id,
@@ -221,15 +228,20 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
     allowed_ids = {d.id for d in docs}
     retrieved_chunks = [h for h in raw_hits if h["doc_id"] in allowed_ids]
 
+    resolved_texts = await asyncio.gather(
+        *(resolve_document_text(d, prefer_edited=body.prefer_edited) for d in docs)
+    ) if docs else []
+    content_source_by_doc: dict[str, str] = {}
     doc_inputs: list[dict] = []
-    for d in docs:
+    for d, (resolved_text, c_src) in zip(docs, resolved_texts):
+        content_source_by_doc[d.id] = c_src
         imgs_for_doc = db_images_by_doc.get(d.id, [])
         doc_inputs.append({
             "doc_id": d.id,
             "title": d.title or "",
             "source": d.source or "",
             "source_type": "file" if getattr(d, "storage_key", None) else "url",
-            "content": d.content or "",
+            "content": resolved_text,
             "page_count": getattr(d, "page_count", None),
             "image_status": getattr(d, "image_status", "") or "",
             "images": [
@@ -299,6 +311,7 @@ async def pack_kb_context_route(kb_id: str, body: KBContextRequest):
                 title=ds["title"],
                 source=ds["source"],
                 strategy=ds["strategy"],
+                content_source=content_source_by_doc.get(ds["doc_id"], "parsed"),
                 total_chars=ds["total_chars"],
                 returned_chars=ds["returned_chars"],
                 selected_section_indexes=ds["selected_section_indexes"],

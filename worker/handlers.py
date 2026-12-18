@@ -669,7 +669,11 @@ async def handle_index_document(payload: dict) -> None:
         # mirroring handle_parse_document's missing-doc branch.
         logger.info("index_document: doc %s missing, skipping", doc_id)
         return
-    content = doc.content
+    if payload.get("use_edited"):
+        from api.routes.edited import resolve_document_text
+        content, _src = await resolve_document_text(doc, prefer_edited=True)
+    else:
+        content = doc.content
 
     cfg = get_settings()
     splitter = Splitter(
@@ -691,7 +695,10 @@ async def handle_index_document(payload: dict) -> None:
             for i, c in enumerate(chunks)
         ]
         async with await PgVectorStore.create() as store:
-            await store.upsert(chunk_data)
+            if hasattr(store, "replace_doc_text_chunks"):
+                await store.replace_doc_text_chunks(doc_id, chunk_data)
+            else:
+                await store.upsert(chunk_data)
     except Exception as e:
         logger.exception("index_document: indexing failed doc=%s", doc_id)
         DOCUMENT_OUTCOMES.labels(outcome="indexing_error").inc()

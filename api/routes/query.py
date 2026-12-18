@@ -79,7 +79,16 @@ async def query_kb(kb_id: str, body: QueryRequest):
             # and "raw retrieval for custom prompting" use this.
             step.enabled = False
 
-    ctx = await pipeline.run(body.query, kb_id=kb_id, top_k=body.top_k)
+    scoped_doc_ids: list[str] | None = None
+    if body.doc_ids is not None:
+        scoped_doc_ids = list(dict.fromkeys(d.strip() for d in body.doc_ids if d and d.strip()))
+
+    if scoped_doc_ids is not None:
+        ctx = await pipeline.run(
+            body.query, kb_id=kb_id, top_k=body.top_k, doc_ids=scoped_doc_ids,
+        )
+    else:
+        ctx = await pipeline.run(body.query, kb_id=kb_id, top_k=body.top_k)
 
     # GenerateStep owns the sources-from-final_results conversion; when
     # it's skipped (retrieve_only) we populate the same shape here so

@@ -1146,10 +1146,15 @@ async def get_document_structure(
         False,
         description="When true, omit decorative images (QR codes, banners, dividers) from images[] and section bindings.",
     ),
+    prefer_edited: bool = Query(
+        False,
+        description="When true, build sections and profile from the caller's latest UTF-8 edited rendition when present.",
+    ),
 ):
     """Structured sections IR (headings / slides + speaker notes / anchored images)
     plus deterministic document profile and hydrated image metadata.
     """
+    from api.routes.edited import resolve_document_text
     from api.routes.images import build_image_responses
     from parsers.postprocess import (
         clean_markdown,
@@ -1176,7 +1181,10 @@ async def get_document_structure(
         db_images, kb_id=kb_id, doc_id=doc_id, exclude_decorative=exclude_decorative,
     )
     doc_source_type = "file" if _safe_opt_str(doc, "storage_key") else "url"
-    cleaned = clean_markdown(doc.content or "", source_type=doc_source_type)
+    raw_content, content_source = await resolve_document_text(
+        doc, prefer_edited=prefer_edited,
+    )
+    cleaned = clean_markdown(raw_content, source_type=doc_source_type)
     img_dicts_for_sections = [im.model_dump() for im in images]
     sections = extract_sections(cleaned, img_dicts_for_sections)
     profile = DocumentProfileResponse(**compute_document_profile(
@@ -1193,6 +1201,7 @@ async def get_document_structure(
         title=doc.title,
         source=doc.source,
         status=doc.status,
+        content_source=content_source,
         doc_profile=profile,
         sections=[DocumentSectionItem(**s) for s in sections],
         images=images,
@@ -1223,6 +1232,7 @@ async def pack_document_context(
       * Long docs without ``query`` preserve outline, intro, conclusion, and
         data-dense paragraphs proportionally across all sections.
     """
+    from api.routes.edited import resolve_document_text
     from api.routes.images import build_image_responses
     from parsers.postprocess import compute_document_profile, pack_context
 
@@ -1241,7 +1251,9 @@ async def pack_document_context(
         db_images = list(img_result.scalars().all())
 
     all_img_dicts = _image_dicts_from_rows(db_images)
-    raw_content = doc.content or ""
+    raw_content, content_source = await resolve_document_text(
+        doc, prefer_edited=body.prefer_edited,
+    )
 
     # Optional semantic retrieval boost when query is given and index exists.
     retrieved_chunks: list[dict] = []
@@ -1258,7 +1270,7 @@ async def pack_document_context(
             embedder = get_embedder()
             q_emb = await embedder.embed(body.query.strip())
             async with await PgVectorStore.create() as store:
-                hits = await store.vector_search(q_emb, kb_id, top_k=20)
+                hits = await store.vector_search(q_emb, kb_id, top_k=20, doc_ids=[doc_id])
             retrieved_chunks = [
                 {"content": h.content, "score": h.score, "parent_id": h.parent_id}
                 for h in hits
@@ -1307,6 +1319,7 @@ async def pack_document_context(
         kb_id=doc.kb_id,
         title=doc.title,
         strategy=packed["strategy"],
+        content_source=content_source,
         truncated=packed["truncated"],
         total_chars=packed["total_chars"],
         returned_chars=packed["returned_chars"],
@@ -1429,15 +1442,24 @@ async def enrich_document(
                         enqueue_in_session(session, "analyze_images", vision_payload)
                         enqueued.append("analyze_images")
 
-            # 3. On-demand vector indexing (idempotent while pending/completed)
+            # 3. On-demand vector indexing (idempotent while pending/completed,
+            #    except when prefer_edited=True explicitly requests re-indexing
+            #    from a stored edited rendition).
+            has_edited_key = bool(_safe_opt_str(doc, "edited_storage_key"))
+            allow_reindex = bool(body.prefer_edited and has_edited_key)
             if (
                 body.index
                 and get_settings().enable_indexing
-                and doc.index_status not in ("completed", "pending")
-                and (doc.content or "").strip()
+                and (
+                    (allow_reindex and doc.index_status != "pending")
+                    or (doc.index_status not in ("completed", "pending") and (doc.content or "").strip())
+                )
             ):
                 doc.index_status = "pending"
-                enqueue_in_session(session, "index_document", {"doc_id": doc_id, "kb_id": kb_id})
+                index_payload: dict = {"doc_id": doc_id, "kb_id": kb_id}
+                if allow_reindex:
+                    index_payload["use_edited"] = True
+                enqueue_in_session(session, "index_document", index_payload)
                 enqueued.append("index_document")
 
         await session.commit()

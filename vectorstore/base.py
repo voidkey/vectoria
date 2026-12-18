@@ -28,12 +28,22 @@ class VectorStore(ABC):
 
     @abstractmethod
     async def vector_search(
-        self, embedding: list[float], kb_id: str, top_k: int
+        self,
+        embedding: list[float],
+        kb_id: str,
+        top_k: int,
+        *,
+        doc_ids: list[str] | None = None,
     ) -> list[SearchResult]: ...
 
     @abstractmethod
     async def keyword_search(
-        self, query: str, kb_id: str, top_k: int
+        self,
+        query: str,
+        kb_id: str,
+        top_k: int,
+        *,
+        doc_ids: list[str] | None = None,
     ) -> list[SearchResult]: ...
 
     @abstractmethod

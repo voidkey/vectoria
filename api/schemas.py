@@ -233,6 +233,7 @@ class DocumentStructureResponse(BaseModel):
     title: str
     source: str
     status: str
+    content_source: Literal["parsed", "edited"] = "parsed"
     doc_profile: DocumentProfileResponse
     sections: list[DocumentSectionItem] = []
     images: list[DocumentImageResponse] = []
@@ -244,6 +245,7 @@ class DocumentContextRequest(BaseModel):
     exclude_decorative: bool = True
     include_images: bool = True
     use_retrieval: bool = True
+    prefer_edited: bool = False
 
 
 class DocumentContextResponse(BaseModel):
@@ -251,6 +253,7 @@ class DocumentContextResponse(BaseModel):
     kb_id: str
     title: str
     strategy: Literal["full", "query_sections", "structured_digest"]
+    content_source: Literal["parsed", "edited"] = "parsed"
     truncated: bool
     total_chars: int
     returned_chars: int
@@ -268,6 +271,7 @@ class DocumentEnrichRequest(BaseModel):
     language: str | None = None
     force_vision: bool = False
     index: bool = False
+    prefer_edited: bool = False
 
 
 class DocumentEnrichResponse(BaseModel):
@@ -287,6 +291,7 @@ class KBContextRequest(BaseModel):
     exclude_decorative: bool = True
     include_images: bool = True
     use_retrieval: bool = True
+    prefer_edited: bool = False
 
 
 class KBContextDocumentItem(BaseModel):
@@ -294,6 +299,7 @@ class KBContextDocumentItem(BaseModel):
     title: str = ""
     source: str = ""
     strategy: Literal["full", "query_sections", "structured_digest"]
+    content_source: Literal["parsed", "edited"] = "parsed"
     total_chars: int
     returned_chars: int
     selected_section_indexes: list[int] = []
@@ -324,10 +330,14 @@ class EditedContentRequest(BaseModel):
     equal the document's current ``edited_revision`` or the write is
     rejected with 409. Batch callers should always send it; ad-hoc callers
     can omit it and accept last-writer-wins.
+
+    Set ``reindex=True`` to asynchronously rebuild the document's text chunks
+    in pgvector from this edited rendition (when ``ENABLE_INDEXING=true``).
     """
     content: str = Field(..., min_length=1)
     filename: str | None = None
     base_revision: int | None = None
+    reindex: bool = False
 
 
 class EditedContentResponse(BaseModel):
@@ -373,6 +383,11 @@ class DocumentListResponse(PaginatedResponse):
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=100)
+    doc_ids: list[str] | None = Field(
+        default=None,
+        max_length=50,
+        description="Optional subset of document IDs within the KB to scope retrieval.",
+    )
     rerank: bool = False
     # Default flipped to False in W6-8 after eval/reports/baseline-2026-04-22.json
     # showed the LLM-driven query rewrite dropped CJK hit@1 from 0.70

@@ -6,8 +6,15 @@ class Pipeline:
     def __init__(self, steps: list[PipelineStep]):
         self.steps = steps
 
-    async def run(self, query: str, kb_id: str, top_k: int = 5) -> PipelineContext:
-        ctx = PipelineContext(query=query, kb_id=kb_id, top_k=top_k)
+    async def run(
+        self,
+        query: str,
+        kb_id: str,
+        top_k: int = 5,
+        *,
+        doc_ids: list[str] | None = None,
+    ) -> PipelineContext:
+        ctx = PipelineContext(query=query, kb_id=kb_id, top_k=top_k, doc_ids=doc_ids)
         for step in self.steps:
             if step.enabled:
                 ctx = await step.run(ctx)

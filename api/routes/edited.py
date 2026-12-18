@@ -25,6 +25,7 @@ and re-embedding, which is a separate piece of work.
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from sqlalchemy import select, update
@@ -214,6 +215,63 @@ async def _store_edit(
     )
 
 
+async def resolve_document_text(
+    doc: Document, *, prefer_edited: bool = False,
+) -> tuple[str, Literal["parsed", "edited"]]:
+    """Return ``(text, content_source)`` for ``doc``.
+
+    When ``prefer_edited=True`` and the document has a stored UTF-8 edited
+    rendition in object storage, returns that rendition with
+    ``content_source="edited"``. Falls back cleanly to ``doc.content``
+    (``content_source="parsed"``) when no edited rendition exists, when the
+    edited artifact is binary/non-UTF-8, or when storage read fails.
+    """
+    parsed = doc.content or ""
+    if not prefer_edited:
+        return parsed, "parsed"
+    edit_key = getattr(doc, "edited_storage_key", None)
+    if not isinstance(edit_key, str) or not edit_key.strip():
+        return parsed, "parsed"
+    try:
+        obj_storage = await get_storage()
+        raw = await obj_storage.get(edit_key)
+        text = raw.decode("utf-8")
+        if text.strip():
+            return text, "edited"
+    except UnicodeDecodeError:
+        logger.debug(
+            "resolve_document_text: edited artifact %s is non-UTF-8; falling back to parsed content",
+            edit_key,
+        )
+    except Exception:
+        logger.warning(
+            "resolve_document_text: failed to read edited artifact %s; falling back to parsed content",
+            edit_key, exc_info=True,
+        )
+    return parsed, "parsed"
+
+
+async def _enqueue_edited_reindex(kb_id: str, doc_id: str) -> None:
+    """Best-effort enqueue of an ``index_document`` task reading the edited rendition."""
+    if not get_settings().enable_indexing:
+        return
+    from worker.queue import PRIORITY_NORMAL, enqueue_in_session
+
+    async with get_session() as session:
+        await session.execute(
+            update(Document)
+            .where(Document.id == doc_id, Document.kb_id == kb_id)
+            .values(index_status="pending")
+        )
+        enqueue_in_session(
+            session,
+            "index_document",
+            {"doc_id": doc_id, "kb_id": kb_id, "use_edited": True},
+            priority=PRIORITY_NORMAL,
+        )
+        await session.commit()
+
+
 @router.put(
     "/{kb_id}/documents/{doc_id}/edited",
     response_model=EditedContentResponse,
@@ -241,13 +299,16 @@ async def put_edited_content(
             },
         )
 
-    return await _store_edit(
+    resp = await _store_edit(
         kb_id, doc_id,
         raw=body.content.encode("utf-8"),
         filename=_safe_filename(body.filename, default=_DEFAULT_TEXT_FILENAME),
         content_type="text/markdown; charset=utf-8",
         base_revision=body.base_revision,
     )
+    if body.reindex:
+        await _enqueue_edited_reindex(kb_id, doc_id)
+    return resp
 
 
 @router.post(

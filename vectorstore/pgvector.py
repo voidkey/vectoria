@@ -39,11 +39,12 @@ _CREATE_INDEXES = [
 # ---------------------------------------------------------------------------
 _pool: asyncpg.Pool | None = None
 _pool_initialised: bool = False
+_supports_iterative_scan: bool = False
 
 
 async def _get_pool() -> asyncpg.Pool:
     """Return (and lazily create) the shared asyncpg connection pool."""
-    global _pool, _pool_initialised  # noqa: PLW0603
+    global _pool, _pool_initialised, _supports_iterative_scan  # noqa: PLW0603
     if _pool is not None:
         return _pool
     cfg = get_settings()
@@ -59,17 +60,28 @@ async def _get_pool() -> asyncpg.Pool:
             await conn.execute(_CREATE_CHUNKS_TABLE.format(dim=cfg.embedding_dimensions))
             for idx_sql in _CREATE_INDEXES:
                 await conn.execute(idx_sql)
+            # pgvector >= 0.8 exposes hnsw.iterative_scan which prevents
+            # pre-filtered queries (WHERE kb_id = ... AND doc_id = ANY(...))
+            # from under-returning results on shared multi-tenant HNSW indexes.
+            try:
+                has_iter = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')"
+                )
+                _supports_iterative_scan = bool(has_iter)
+            except Exception:
+                _supports_iterative_scan = False
         _pool_initialised = True
     return _pool
 
 
 async def close_pool() -> None:
     """Shut down the pool. Called from app lifespan."""
-    global _pool, _pool_initialised  # noqa: PLW0603
+    global _pool, _pool_initialised, _supports_iterative_scan  # noqa: PLW0603
     if _pool is not None:
         await _pool.close()
         _pool = None
         _pool_initialised = False
+        _supports_iterative_scan = False
 
 
 class PgVectorStore(VectorStore):
@@ -98,38 +110,93 @@ class PgVectorStore(VectorStore):
                 records,
             )
 
-    async def vector_search(
-        self, embedding: list[float], kb_id: str, top_k: int
-    ) -> list[SearchResult]:
-        """Cosine-distance nearest-neighbour search under a kb_id filter.
+    async def replace_doc_text_chunks(self, doc_id: str, chunks: list[ChunkData]) -> None:
+        """Atomically replace text chunks for ``doc_id`` without touching image chunks.
 
-        ``hnsw.ef_search`` is the HNSW runtime knob: bigger = higher
-        recall at the cost of latency. We set it to ``max(40, top_k *
-        4)`` so pre-filtered queries against tiny KBs don't suffer
-        from HNSW returning too few candidates for the ``kb_id``
-        filter to survive. 40 is pgvector's default floor; 4× top_k
-        scales with the caller's request size.
+        Prevents stale duplicate chunks when a document is re-indexed (e.g.
+        after an edited-rendition reindex or a retry after partial work) while
+        preserving any existing multimodal ``image://`` chunks.
         """
+        records = [
+            (c.id, c.doc_id, c.kb_id, c.content, json.dumps(c.embedding), c.chunk_index, c.parent_id)
+            for c in chunks
+        ]
         async with self._pool.acquire() as conn:
-            ef_search = max(40, top_k * 4)
-            await conn.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
-            rows = await conn.fetch(
-                """
-                SELECT id, content, doc_id, parent_id,
-                       1 - (embedding <=> $1::vector) AS score
-                FROM chunks
-                WHERE kb_id = $2
-                ORDER BY embedding <=> $1::vector
-                LIMIT $3
-                """,
-                json.dumps(embedding), kb_id, top_k,
-            )
+            async with conn.transaction():
+                await conn.execute(
+                    "DELETE FROM chunks WHERE doc_id = $1 AND (parent_id IS NULL OR parent_id NOT LIKE 'image://%')",
+                    doc_id,
+                )
+                if records:
+                    await conn.executemany(
+                        """
+                        INSERT INTO chunks (id, doc_id, kb_id, content, embedding, chunk_index, parent_id)
+                        VALUES ($1, $2, $3, $4, $5::vector, $6, $7)
+                        ON CONFLICT (id) DO UPDATE SET content=EXCLUDED.content, embedding=EXCLUDED.embedding, chunk_index=EXCLUDED.chunk_index, parent_id=EXCLUDED.parent_id
+                        """,
+                        records,
+                    )
+
+    async def vector_search(
+        self,
+        embedding: list[float],
+        kb_id: str,
+        top_k: int,
+        *,
+        doc_ids: list[str] | None = None,
+    ) -> list[SearchResult]:
+        """Cosine-distance nearest-neighbour search under a ``kb_id`` (and optional ``doc_ids``) filter.
+
+        ``SET LOCAL hnsw.ef_search`` MUST execute inside an explicit transaction
+        block in asyncpg — outside a transaction PostgreSQL discards ``SET LOCAL``
+        immediately before the following ``SELECT``. When running on pgvector
+        >= 0.8 we also enable ``hnsw.iterative_scan = relaxed_order`` inside the
+        same transaction so filtered queries on shared multi-tenant HNSW indexes
+        do not under-return results.
+        """
+        if doc_ids is not None and len(doc_ids) == 0:
+            return []
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                ef_search = max(40, int(top_k) * 4)
+                await conn.execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
+                if _supports_iterative_scan:
+                    await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                if doc_ids is not None:
+                    rows = await conn.fetch(
+                        """
+                        SELECT id, content, doc_id, parent_id,
+                               1 - (embedding <=> $1::vector) AS score
+                        FROM chunks
+                        WHERE kb_id = $2 AND doc_id = ANY($3::text[])
+                        ORDER BY embedding <=> $1::vector
+                        LIMIT $4
+                        """,
+                        json.dumps(embedding), kb_id, list(doc_ids), top_k,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT id, content, doc_id, parent_id,
+                               1 - (embedding <=> $1::vector) AS score
+                        FROM chunks
+                        WHERE kb_id = $2
+                        ORDER BY embedding <=> $1::vector
+                        LIMIT $3
+                        """,
+                        json.dumps(embedding), kb_id, top_k,
+                    )
         return [SearchResult(chunk_id=r["id"], content=r["content"], score=r["score"], doc_id=r["doc_id"], parent_id=r["parent_id"]) for r in rows]
 
     async def keyword_search(
-        self, query: str, kb_id: str, top_k: int
+        self,
+        query: str,
+        kb_id: str,
+        top_k: int,
+        *,
+        doc_ids: list[str] | None = None,
     ) -> list[SearchResult]:
-        """Trigram word-similarity keyword search.
+        """Trigram word-similarity keyword search (optionally scoped to ``doc_ids``).
 
         Before W6-1a this used ``to_tsvector('simple', ...)`` + BM25,
         which tokenized CJK paragraphs as a single token and returned
@@ -153,18 +220,33 @@ class PgVectorStore(VectorStore):
         selective than raw similarity and 0.6 correctly separates "the
         query substring appears" from "random noise overlap".
         """
+        if doc_ids is not None and len(doc_ids) == 0:
+            return []
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, content, doc_id, parent_id,
-                       word_similarity($1, content) AS score
-                FROM chunks
-                WHERE kb_id = $2 AND content %> $1
-                ORDER BY score DESC
-                LIMIT $3
-                """,
-                query, kb_id, top_k,
-            )
+            if doc_ids is not None:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, content, doc_id, parent_id,
+                           word_similarity($1, content) AS score
+                    FROM chunks
+                    WHERE kb_id = $2 AND doc_id = ANY($3::text[]) AND content %> $1
+                    ORDER BY score DESC
+                    LIMIT $4
+                    """,
+                    query, kb_id, list(doc_ids), top_k,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, content, doc_id, parent_id,
+                           word_similarity($1, content) AS score
+                    FROM chunks
+                    WHERE kb_id = $2 AND content %> $1
+                    ORDER BY score DESC
+                    LIMIT $3
+                    """,
+                    query, kb_id, top_k,
+                )
         return [SearchResult(chunk_id=r["id"], content=r["content"], score=r["score"], doc_id=r["doc_id"], parent_id=r["parent_id"]) for r in rows]
 
     async def delete_by_doc(self, doc_id: str) -> None:

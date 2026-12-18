@@ -8,6 +8,7 @@ class PipelineContext:
     query: str
     kb_id: str
     top_k: int = 5
+    doc_ids: list[str] | None = None
     rewritten_query: str = ""
     vector_results: list[SearchResult] = field(default_factory=list)
     keyword_results: list[SearchResult] = field(default_factory=list)
