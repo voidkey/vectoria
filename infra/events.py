@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import AsyncIterator
+from typing import AsyncIterator, Sequence
 
 from config import get_settings
 
@@ -153,6 +153,100 @@ async def wait_for_doc_wakeups(
         if pubsub is not None:
             try:
                 await pubsub.unsubscribe(doc_event_channel(doc_id))
+                await pubsub.close()
+            except Exception:
+                pass
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+
+async def wait_for_docs_wakeups(
+    doc_ids: Sequence[str],
+    *,
+    poll_fallback_seconds: float = 2.0,
+) -> AsyncIterator[str | None]:
+    """Yield a changed ``doc_id`` (from Redis Pub/Sub) or ``None`` (periodic tick).
+
+    Multiplexes up to dozens of document event channels onto a single Redis
+    Pub/Sub connection so KB-level SSE streams never open multiple connections.
+    Fails open to periodic ``None`` ticks when Redis is unconfigured or errors.
+    """
+    channels = [doc_event_channel(did) for did in doc_ids if did]
+    if not channels:
+        return
+
+    url = _redis_url()
+    client = None
+    pubsub = None
+    if url:
+        try:
+            import redis.asyncio as aioredis
+            client = aioredis.from_url(
+                url,
+                decode_responses=True,
+                socket_connect_timeout=1.5,
+                socket_timeout=None,
+            )
+            pubsub = client.pubsub(ignore_subscribe_messages=True)
+            await pubsub.subscribe(*channels)
+        except Exception:
+            logger.debug(
+                "events: redis multi-subscribe unavailable (%d docs); using poll fallback",
+                len(channels), exc_info=True,
+            )
+            if pubsub is not None:
+                try:
+                    await pubsub.close()
+                except Exception:
+                    pass
+                pubsub = None
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+                client = None
+
+    try:
+        while True:
+            if pubsub is not None:
+                try:
+                    msg = await asyncio.wait_for(
+                        pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_fallback_seconds),
+                        timeout=poll_fallback_seconds + 0.5,
+                    )
+                    if msg and msg.get("type") == "message":
+                        changed_id: str | None = None
+                        raw_data = msg.get("data")
+                        if isinstance(raw_data, str):
+                            try:
+                                parsed = json.loads(raw_data)
+                                if isinstance(parsed, dict) and parsed.get("doc_id"):
+                                    changed_id = str(parsed["doc_id"])
+                            except Exception:
+                                changed_id = None
+                        yield changed_id
+                    else:
+                        yield None
+                except asyncio.TimeoutError:
+                    yield None
+                except Exception:
+                    logger.debug("events: redis multi-pubsub error; degrading to poll", exc_info=True)
+                    try:
+                        await pubsub.close()
+                    except Exception:
+                        pass
+                    pubsub = None
+                    yield None
+            else:
+                await asyncio.sleep(poll_fallback_seconds)
+                yield None
+    finally:
+        if pubsub is not None:
+            try:
                 await pubsub.close()
             except Exception:
                 pass

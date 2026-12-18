@@ -5,10 +5,10 @@ A lightweight RAG (Retrieval-Augmented Generation) backend service built with Fa
 ## Features
 
 - **Multi-format document ingestion** — PDF, DOCX, PPTX, XLSX, CSV, Markdown, plain text, images, audio (transcribed via Volcengine ASR or any OpenAI-compatible transcription endpoint), and URLs
-- **Async document processing** — persistent PG-backed task queue with status tracking, auto-retry, and separate worker process (no Redis needed)
+- **Async document processing** — persistent PG-backed task queue with priority scheduling, configurable async concurrency (`WORKER_CONCURRENCY`), lock-lease heartbeat renewal, auto-retry, and real-time single-doc & KB-level multiplexed SSE progress streams (`GET .../events`)
 - **Image extraction, structured vision & multimodal RAG** — automatically extracts images from documents, stores them in S3-compatible object storage, describes them in the caller's requested language (`X-Language` / `language` param) with structured `category` + original-language `verbatim_text`, deduplicates via tenant-scoped pHash cache, and indexes usable image semantics into pgvector
-- **Structured views & budget-aware context packing** — deterministic post-parse cleaning, canonical `image://{index}` anchors, `GET .../structure` (with PPTX speaker notes & ASR timestamped segments), single-doc `POST .../documents/{doc_id}/context`, multi-doc `POST .../knowledgebases/{kb_id}/context`, and staged ingestion profiles (`full` / `fast` / `metadata_only`) with on-demand `POST .../enrich`
-- **Hybrid search** — combines vector similarity search with CJK-friendly `pg_trgm` keyword search via Reciprocal Rank Fusion
+- **Structured views & budget-aware context packing** — deterministic post-parse cleaning, canonical `image://{index}` anchors, Markdown/section-aware contextual chunking, `GET .../structure` (with PPTX speaker notes & ASR timestamped segments), single-doc `POST .../documents/{doc_id}/context`, multi-doc `POST .../knowledgebases/{kb_id}/context`, opt-in `prefer_edited=true` & edited re-indexing, and staged ingestion profiles (`full` / `fast` / `metadata_only`) with on-demand `POST .../enrich`
+- **Hybrid search** — combines transactional HNSW vector similarity search (`doc_ids` scoping + `iterative_scan` support) with CJK-friendly `pg_trgm` keyword search via Reciprocal Rank Fusion
 - **Modular RAG pipeline** — Query Rewrite → Retrieve → Fusion → Rerank → Context Expand → Generate
 - **OpenAI-compatible** — works with any OpenAI-compatible LLM/embedding endpoint (OpenAI, DeepSeek, Ollama, etc.)
 - **Pluggable parsers** — native Office (mammoth/python-pptx/openpyxl), [PaddleOCR-VL](https://github.com/PaddlePaddle/PaddleOCR) HTTP gateway as primary PDF engine (layout + OCR + tables + formulas), MinerU remote API as PDF fallback B, [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) text-layer fallback, [rapidocr](https://github.com/RapidAI/RapidOCR) for image OCR, [markitdown](https://github.com/microsoft/markitdown) as last resort. Default PDF chain: `[paddle, mineru, pdfium, markitdown]` — failures cascade automatically. Heavy parsers run isolated in subprocesses.
@@ -87,6 +87,7 @@ Parse a file or URL into Markdown without storing it. Returns parsed Markdown al
 ```
 POST   /v1/knowledgebases                  # create
 GET    /v1/knowledgebases                  # list
+GET    /v1/knowledgebases/{kb_id}/events   # multiplexed SSE progress stream for multiple doc_ids
 POST   /v1/knowledgebases/{kb_id}/context  # multi-document budget-aware context packing
 DELETE /v1/knowledgebases/{kb_id}          # delete
 ```

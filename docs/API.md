@@ -123,6 +123,19 @@
 | `exclude_decorative` | bool | `true` | 过滤装饰图/二维码 |
 | `include_images` | bool | `true` | 是否返回对齐图片及实时预签名 URL |
 | `use_retrieval` | bool | `true` | 启用检索时结合 KB 级 pgvector（含多模态图片语义 chunk）加权 |
+| `prefer_edited` | bool | `false` | 为 `true` 时优先读取各文档最新的 UTF-8 编辑版本（无编辑稿或二进制稿自动回退 `parsed`），响应中每篇文档通过 `content_source` 标明实际来源 |
+
+#### KB 级多文档聚合 SSE 进度流（`GET /knowledgebases/{kb_id}/events`）
+
+当客户端一次上传多篇文档时，可通过单条 SSE 连接复用订阅最多 50 篇文档的处理与 Vision 进度（避免浏览器 HTTP/1.1 同域名 6 并发连接上限）：
+
+| Query 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `doc_ids` | string | 必填 | 逗号分隔的文档 ID 列表（1–50 个） |
+| `wait_vision` | bool | `true` | 是否等待全部文档的 Vision 分析达到终态后再发 `done` |
+| `max_seconds` | int | `300` | 流最长存活时间（5–600 秒），超时发 `event: timeout` |
+
+推送事件类型：`event: status`（单文档状态变更快照）、`event: deleted`（文档不存在或中途删除）、`: keepalive`（15s 心跳注释）、`event: done`（全部终态汇总 `{kb_id, total, completed, failed, deleted, documents}`）。
 
 ---
 
@@ -138,9 +151,9 @@
 | GET | `/knowledgebases/{kb_id}/documents` | 列出知识库下所有文档 | 200 |
 | GET | `/knowledgebases/{kb_id}/documents/{doc_id}` | 查询单个文档状态/详情（支持 `include_content=false` 轻量轮询、`include_source_url=true`、`clean=true`、`plain_text=true`） | 200 |
 | GET | `/knowledgebases/{kb_id}/documents/{doc_id}/events` | SSE 实时进度流（推送 `status` / `vision_progress` 变化直至 `done`，支持 `?wait_vision=true&max_seconds=300`，基于 Redis Pub/Sub 并自动降级） | 200 |
-| GET | `/knowledgebases/{kb_id}/documents/{doc_id}/structure` | 获取结构化章节视图（含 Slide/Notes、ASR 时间分段 `start_seconds`/`end_seconds`、行内 `[image://i]` 锚点、素材画像 `doc_profile`、可选 `exclude_decorative=true`） | 200 |
-| POST | `/knowledgebases/{kb_id}/documents/{doc_id}/context` | 预算感知上下文打包（按 `max_chars` + 可选 `query` 智能取完整章节或保真浓缩，替代硬截断） | 200 |
-| POST | `/knowledgebases/{kb_id}/documents/{doc_id}/enrich` | 按需补跑/升级异步阶段（`parse` / `vision: standard\|detailed` / `language` / `index`） | 202 |
+| GET | `/knowledgebases/{kb_id}/documents/{doc_id}/structure` | 获取结构化章节视图（含 Slide/Notes、ASR 时间分段 `start_seconds`/`end_seconds`、行内 `[image://i]` 锚点、素材画像 `doc_profile`、可选 `exclude_decorative=true`、`prefer_edited=true`） | 200 |
+| POST | `/knowledgebases/{kb_id}/documents/{doc_id}/context` | 预算感知上下文打包（按 `max_chars` + 可选 `query` + 可选 `prefer_edited=true` 智能取完整章节或保真浓缩，替代硬截断） | 200 |
+| POST | `/knowledgebases/{kb_id}/documents/{doc_id}/enrich` | 按需补跑/升级异步阶段（`parse` / `vision: standard\|detailed` / `language` / `index` / `prefer_edited`） | 202 |
 | DELETE | `/knowledgebases/{kb_id}/documents/{doc_id}` | 删除文档及其向量数据 | 204 |
 | POST | `/knowledgebases/{kb_id}/documents/{doc_id}/reparse` | 按原 doc_id 重新解析（见下方说明） | 202 |
 | PUT | `/knowledgebases/{kb_id}/documents/{doc_id}/edited` | 存入编辑后的正文（JSON） | 200 |
@@ -213,24 +226,10 @@
 | `title` | string | 文档标题 |
 | `source` | string | 来源（URL 或文件名） |
 | `chunk_count` | int | 分块数量（初始为 0，完成后更新） |
-| `status` | string | 状态：`indexing` / `completed` / `failed` |
+| `status` | string | 状态：`queued` / `parsing` / `completed` / `failed` |
 | `index_status` | string | 索引状态：`pending` / `completed` / `failed` / `skipped`（见下方说明） |
 | `error_msg` | string | 失败时的错误信息 |
 | `created_at` | string | 创建时间（ISO 8601 格式） |
-
-#### KB 级多文档上下文打包（`POST /knowledgebases/{kb_id}/context`）
-
-将同一知识库下多篇已完成文档（支持 `doc_ids` 指定子集）按总字符预算 `max_chars` 智能打包为一份上下文，避免单篇长文档挤占其他参考素材，并返回带 `doc_id` 归属和 `stable_url` 的对齐图片列表：
-
-| 请求字段 | 类型 | 默认 | 说明 |
-| --- | --- | --- | --- |
-| `max_chars` | int | `12000` | 总字符上限（500–200000） |
-| `query` | string \| null | `null` | 可选检索意图；命中时按向量+词法+视觉文本相关性加权分配预算（`strategy="query_docs"`），未提供时按 `sqrt(len)` 均衡分配（`strategy="multi_doc_digest"`） |
-| `doc_ids` | string[] \| null | `null` | 可选限定参与打包的文档 ID 列表（最多 50） |
-| `max_docs` | int | `10` | 最多纳入的文档数（1–50） |
-| `exclude_decorative` | bool | `true` | 过滤装饰图/二维码 |
-| `include_images` | bool | `true` | 是否返回对齐图片及实时预签名 URL |
-| `use_retrieval` | bool | `true` | 启用检索时结合 KB 级 pgvector（含多模态图片语义 chunk）加权 |
 | `content` | string | 解析后的 Markdown 内容 |
 | `outline` | OutlineItem[] | 文档大纲 |
 | `image_count` | int | 图片数量 |
@@ -244,24 +243,10 @@
 | `title` | string | 标题 |
 | `source` | string | 来源 |
 | `chunk_count` | int | 分块数量 |
-| `status` | string | `indexing` / `completed` / `failed` |
+| `status` | string | `queued` / `parsing` / `completed` / `failed` |
 | `index_status` | string | `pending` / `completed` / `failed` / `skipped`（见下方说明） |
 | `error_msg` | string | 错误信息 |
 | `created_at` | string | 创建时间（ISO 8601 格式） |
-
-#### KB 级多文档上下文打包（`POST /knowledgebases/{kb_id}/context`）
-
-将同一知识库下多篇已完成文档（支持 `doc_ids` 指定子集）按总字符预算 `max_chars` 智能打包为一份上下文，避免单篇长文档挤占其他参考素材，并返回带 `doc_id` 归属和 `stable_url` 的对齐图片列表：
-
-| 请求字段 | 类型 | 默认 | 说明 |
-| --- | --- | --- | --- |
-| `max_chars` | int | `12000` | 总字符上限（500–200000） |
-| `query` | string \| null | `null` | 可选检索意图；命中时按向量+词法+视觉文本相关性加权分配预算（`strategy="query_docs"`），未提供时按 `sqrt(len)` 均衡分配（`strategy="multi_doc_digest"`） |
-| `doc_ids` | string[] \| null | `null` | 可选限定参与打包的文档 ID 列表（最多 50） |
-| `max_docs` | int | `10` | 最多纳入的文档数（1–50） |
-| `exclude_decorative` | bool | `true` | 过滤装饰图/二维码 |
-| `include_images` | bool | `true` | 是否返回对齐图片及实时预签名 URL |
-| `use_retrieval` | bool | `true` | 启用检索时结合 KB 级 pgvector（含多模态图片语义 chunk）加权 |
 | `has_edit` | bool | 是否存在编辑版本 |
 | `edited_revision` | int | 编辑版本号（单调递增） |
 | `edited_at` | string \| null | 当前编辑版本的写入时间 |
@@ -284,7 +269,10 @@
 
 正因为两者正交，重新解析（含 `retry_dead_docs` 对失败文档的自动重试）不会破坏已存入的编辑版本，反过来存编辑版本也不会影响文档的解析状态机。
 
-> ⚠️ **编辑版本不参与检索。** `POST /knowledgebases/{kb_id}/query` 的 RAG 召回仍然基于原始解析结果 `documents.content`。把编辑版本接入索引需要重新分块和 embedding，是独立的一期工作，当前**未实现**。
+> **与结构/上下文/检索的联动（默认正交、按需启用）**：
+> - 默认情况下编辑版本不自动改写检索索引，保证写入低延迟且与解析管线解耦。
+> - 调用 `GET .../structure?prefer_edited=true`、`POST .../documents/{doc_id}/context`（`prefer_edited=true`）或 `POST /knowledgebases/{kb_id}/context`（`prefer_edited=true`）时，会自动基于最新 UTF-8 编辑版本生成结构与上下文（并在响应中以 `content_source: "edited" | "parsed"` 标注）。
+> - 调用 `PUT .../edited` 时传 `reindex: true`（或事后调 `POST .../enrich` 传 `{"index": true, "prefer_edited": true}`），即可异步将编辑版本原子替换进 pgvector 文本索引（同时保留多模态图片语义分块）。
 
 #### 请求 - EditedContentRequest（`PUT .../edited`，文本形式）
 
@@ -293,6 +281,7 @@
 | `content` | string | 是 | 编辑后的正文（UTF-8）。全空白视为非法；受 `max_content_chars` 字符上限约束 |
 | `filename` | string | 否 | 存入对象存储时使用的文件名，默认 `content.md`。会被规约为单个路径片段（去掉目录成分），无法越出本文档的前缀 |
 | `base_revision` | int | 否 | 乐观锁：传了就必须等于当前 `edited_revision`，否则返回 409。批量写入的调用方建议总是传 |
+| `reindex` | bool | 否 | 默认 `false`；为 `true` 且 `ENABLE_INDEXING=true` 时异步基于该编辑版本重建文本向量索引 |
 
 #### 请求 - `POST .../edited/file`（文件形式）
 
@@ -442,15 +431,17 @@
 |------|------|------|------|
 | `query` | string | 是 | 查询问题 |
 | `top_k` | int | 否 | 返回的相关片段数，默认 `5` |
+| `doc_ids` | string[] \| null | 否 | 可选限定检索范围的文档 ID 列表（最多 50），同时下推到向量检索与词法检索 |
 | `rerank` | bool | 否 | 是否启用重排序，默认 `false` |
-| `query_rewrite` | bool | 否 | 是否启用查询改写，默认 `true` |
+| `query_rewrite` | bool | 否 | 是否启用查询改写，默认 `false` |
+| `retrieve_only` | bool | 否 | 为 `true` 时跳过 LLM 生成、仅返回召回片段 `sources`，默认 `false` |
 
 #### 响应 - QueryResponse
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `answer` | string | LLM 生成的回答 |
-| `sources` | dict[] | 引用的来源片段列表 |
+| `answer` | string | LLM 生成的回答（`retrieve_only=true` 时为空字符串） |
+| `sources` | dict[] | 引用的来源片段列表；命中多模态图片语义分块时附加 `chunk_type: "image"`、`image_id`、`image_index`、`category`、`width`、`height`、`stable_url` |
 
 > **ENABLE_INDEXING=false 时**: 返回 HTTP `503`，错误码 `1402`（`INDEXING_DISABLED`）。文档仍可通过 `GET /documents/{id}` 访问文本和图片，但无法进行向量检索。
 
