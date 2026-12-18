@@ -29,12 +29,37 @@ logger = logging.getLogger(__name__)
 # died and allow another worker to pick it up.
 _LOCK_TTL = timedelta(minutes=5)
 
+# Task scheduling priorities (higher values are dequeued first).
+# Interactive / low-latency user flows preempt heavy background indexing or
+# full-site captures so foreground uploads stay responsive under load.
+PRIORITY_INTERACTIVE = 20
+PRIORITY_NORMAL = 10
+PRIORITY_BACKGROUND = 0
+
+
+def default_priority(task_type: str, payload: dict | None = None) -> int:
+    """Derive default queue priority from ``task_type`` and ``payload``."""
+    p = payload if isinstance(payload, dict) else {}
+    if task_type == "parse_document":
+        if p.get("processing_profile") in ("fast", "metadata_only") or p.get("force"):
+            return PRIORITY_INTERACTIVE
+        return PRIORITY_NORMAL
+    if task_type == "analyze_images":
+        if p.get("skip_cache") or p.get("force"):
+            return PRIORITY_INTERACTIVE
+        return PRIORITY_NORMAL
+    if task_type == "download_and_store_images":
+        return PRIORITY_NORMAL
+    if task_type in ("index_document", "capture_site"):
+        return PRIORITY_BACKGROUND
+    return PRIORITY_NORMAL
+
 
 async def enqueue(
     task_type: str,
     payload: dict,
     *,
-    priority: int = 0,
+    priority: int | None = None,
     max_attempts: int = 3,
 ) -> str:
     """Insert a new pending task. Returns the task id.
@@ -44,6 +69,7 @@ async def enqueue(
     parse task) — otherwise a DB blip between the two commits can leave
     an orphan row that no worker picks up.
     """
+    resolved_priority = default_priority(task_type, payload) if priority is None else priority
     task_id = str(uuid.uuid4())
     async with get_session() as session:
         task = Task(
@@ -51,12 +77,12 @@ async def enqueue(
             task_type=task_type,
             payload=payload,
             status="pending",
-            priority=priority,
+            priority=resolved_priority,
             max_attempts=max_attempts,
         )
         session.add(task)
         await session.commit()
-    logger.info("Enqueued task %s type=%s", task_id, task_type)
+    logger.info("Enqueued task %s type=%s priority=%d", task_id, task_type, resolved_priority)
     return task_id
 
 
@@ -65,7 +91,7 @@ def enqueue_in_session(
     task_type: str,
     payload: dict,
     *,
-    priority: int = 0,
+    priority: int | None = None,
     max_attempts: int = 3,
 ) -> str:
     """Stage a task row in the caller's session without committing.
@@ -78,13 +104,14 @@ def enqueue_in_session(
 
     Does not log (no task_id yet committed); the runner logs on dequeue.
     """
+    resolved_priority = default_priority(task_type, payload) if priority is None else priority
     task_id = str(uuid.uuid4())
     task = Task(
         id=task_id,
         task_type=task_type,
         payload=payload,
         status="pending",
-        priority=priority,
+        priority=resolved_priority,
         max_attempts=max_attempts,
     )
     session.add(task)

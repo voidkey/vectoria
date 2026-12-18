@@ -1,4 +1,4 @@
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Literal
 from functools import lru_cache
@@ -441,6 +441,12 @@ class Settings(BaseSettings):
     # in one K8s Deployment, everything-else in another — same image, same
     # code, different env.
     worker_queues: str = ""
+
+    # Maximum number of tasks this worker process will execute concurrently
+    # on its asyncio event loop. Default 1 preserves strict serial execution;
+    # set to 2–8 for I/O-bound workloads (remote MinerU/VLM/ASR/embedding
+    # calls) so a slow external HTTP request never blocks lightweight tasks.
+    worker_concurrency: int = Field(default=1, ge=1, le=32)
 
 
 @lru_cache

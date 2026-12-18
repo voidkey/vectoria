@@ -169,7 +169,7 @@ async def retry_dead_docs(
     dry_run: bool = False,
 ) -> tuple[int, int]:
     """Returns (re_enqueued_count, skipped_count)."""
-    from worker.queue import enqueue
+    from worker.queue import PRIORITY_BACKGROUND, enqueue
 
     async with get_session() as session:
         docs = await find_eligible_docs(
@@ -203,7 +203,7 @@ async def retry_dead_docs(
             continue
 
         try:
-            await enqueue("parse_document", payload)
+            await enqueue("parse_document", payload, priority=PRIORITY_BACKGROUND)
             await update_doc(
                 doc.id, status="queued",
                 error_type=None, error_msg="", error_trace=None,
